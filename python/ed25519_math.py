@@ -199,16 +199,18 @@ def load_ed25519_file(path: str) -> Dict:
     u_list: List[int] = []
     t_clamped: List[int] = []
     u_clamped: List[int] = []
+    slot_list: List[Optional[int]] = []
     pubkey_hex = ""
     non_canonical_s = 0
     skipped = 0
+    csv_has_h_slot = False
 
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for raw_line in f:
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
-            r_tok = s_tok = h_tok = m_tok = a_tok = None
+            r_tok = s_tok = h_tok = m_tok = a_tok = slot_tok = None
             if line.startswith("{"):
                 try:
                     obj = json.loads(line)
@@ -219,6 +221,8 @@ def load_ed25519_file(path: str) -> Dict:
                     else:
                         m_tok = str(obj.get("msg", obj.get("m", "")))
                         a_tok = str(obj.get("A", obj.get("pubkey", "")))
+                    if "slot" in obj or "timestamp" in obj:
+                        slot_tok = str(obj.get("slot", obj.get("timestamp", "")))
                 except Exception:
                     skipped += 1
                     continue
@@ -229,9 +233,20 @@ def load_ed25519_file(path: str) -> Dict:
                 if len(parts) < 3:
                     skipped += 1
                     continue
+                low0 = [p.lower() for p in parts]
+                if low0[0] == "r" and low0[1] == "s":
+                    if len(low0) >= 4 and low0[2] == "h" and low0[3] in ("slot", "timestamp", "ts"):
+                        csv_has_h_slot = True
+                    skipped += 1
+                    continue
                 r_tok, s_tok = parts[0], parts[1]
                 if len(parts) == 3:
                     h_tok = parts[2]
+                elif len(parts) == 4 and (csv_has_h_slot or parts[3].isdigit()):
+                    h_tok = parts[2]
+                    slot_tok = parts[3]
+                elif len(parts) >= 5:
+                    m_tok, a_tok, slot_tok = parts[2], parts[3], parts[4]
                 else:
                     m_tok, a_tok = parts[2], parts[3]
 
@@ -290,6 +305,7 @@ def load_ed25519_file(path: str) -> Dict:
             u_list.append(u_i)
             t_clamped.append(tc_i)
             u_clamped.append(uc_i)
+            slot_list.append(_parse_int_or_hex(slot_tok) if slot_tok is not None else None)
 
     # Deduplicate exact (R_hex, S, h) rows & detect same-R nonce reuse
     seen_rsh = set()
@@ -308,6 +324,7 @@ def load_ed25519_file(path: str) -> Dict:
         u_list = [u_list[i] for i in keep]
         t_clamped = [t_clamped[i] for i in keep]
         u_clamped = [u_clamped[i] for i in keep]
+        slot_list = [slot_list[i] for i in keep]
 
     seen_r: Dict[str, int] = {}
     dups: List[Tuple[int, int]] = []
@@ -317,6 +334,7 @@ def load_ed25519_file(path: str) -> Dict:
         else:
             seen_r[rh] = i
 
+    clean_slots = [x for x in slot_list if x is not None]
     return {
         "R_hex_list": R_hex_list,
         "R_int_list": R_int_list,
@@ -326,6 +344,7 @@ def load_ed25519_file(path: str) -> Dict:
         "u_list": u_list,
         "t_clamped": t_clamped,
         "u_clamped": u_clamped,
+        "slot_list": clean_slots if len(clean_slots) == len(S_list) and len(S_list) > 0 else None,
         "pubkey_hex": pubkey_hex,
         "non_canonical_s": non_canonical_s,
         "duplicates": dups,

@@ -958,6 +958,7 @@ def run_ed25519_audit(
     insane_xray: bool = False,
     lsb_scan: bool = False,
     full_bits: bool = False,
+    ascii_scan: bool = False,
 ) -> Optional[int]:
     print("================================================================================")
     print(f" Ed25519 Zero-Knowledge GPU Audit: {csv_path}")
@@ -1053,6 +1054,12 @@ def run_ed25519_audit(
     per_res = adv.check_periodic_ring_pool_ed(data, verify_ed25519_key)
     if per_res is not None:
         return _report_hit(per_res[0], per_res[1])
+
+    # H48: Slot / Timestamp linearly correlated nonce (auto-runs if CSV/JSONL has `slot`/`timestamp`)
+    if data.get("slot_list"):
+        sl_res = adv.check_slot_correlated_nonce_ed(data, data["slot_list"], verify_ed25519_key)
+        if sl_res is not None:
+            return _report_hit(sl_res[0], sl_res[1])
 
     # Breitner-Heninger (2019) Fast LLL + Albrecht-Heninger (2021) BDD-with-Predicate Pre-Filter (4..24 sigs, <15 ms!)
     bh_res = adv.check_breitner_heninger_fast_lll_ed(data, verify_ed25519_key)
@@ -1164,6 +1171,12 @@ def run_ed25519_audit(
                 res_b = solve_msb_bkz_ed(data["t_list"][bw0:bw1], data["u_list"][bw0:bw1], data, d_approx=burst["d_approx"])
                 if res_b is not None:
                     return _report_hit(res_b[0], f"ED25519_N43_N44_LOCAL_BURST_MSB_{res_b[1]}b", f"Window: [{bw0}:{bw1}]")
+        if ascii_scan and n >= 60:
+            asc_res = adv.solve_ascii_digit_nonce_ed(
+                data["t_list"], data["u_list"], data, _run_gpu_xray_batch_ed, verify_ed25519_key
+            )
+            if asc_res is not None:
+                return _report_hit(asc_res[0], asc_res[1])
     elif 15 <= n < 60:
         # Small-sample fallback: direct RFC 8032 clamped-scalar BKZ-24 (251-bit target, +1b gain over mod L)
         t_sm = time.perf_counter()
@@ -1245,6 +1258,7 @@ def main():
     ap.add_argument("--insane-xray", action="store_true")
     ap.add_argument("--lsb", action="store_true")
     ap.add_argument("--full-bits", action="store_true")
+    ap.add_argument("--ascii", action="store_true", help="Enable N40 8-shift Horne ASCII-digit nonce scan")
     ap.add_argument("--all-scans", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -1253,11 +1267,12 @@ def main():
         run_self_test()
         return
     if args.all_scans:
-        args.ultra_xray = args.lsb = args.full_bits = True
+        args.ultra_xray = args.lsb = args.full_bits = args.ascii = True
     run_ed25519_audit(
         args.target, out_log=args.out, suspects_log=args.suspects,
         deep_dual=args.deep_dual, ultra_xray=args.ultra_xray, dead_zone=args.dead_zone,
         insane_xray=args.insane_xray, lsb_scan=args.lsb, full_bits=args.full_bits,
+        ascii_scan=args.ascii,
     )
 
 
