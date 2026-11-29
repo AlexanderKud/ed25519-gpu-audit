@@ -102,34 +102,60 @@ def encode_compact_u16(val: int) -> bytes:
 
 def parse_solana_raw_tx(raw_tx: bytes, verify: bool = False) -> List[Dict]:
     """
-    Parse a raw serialized Solana transaction (Legacy or Versioned v0) into a list of
-    Ed25519 signature dicts: {pubkey_b58, pubkey_hex, R_hex, S_int, h_int, valid}.
+    Parse a raw serialized Solana transaction (Legacy, Versioned v0, or Versioned v1 / SIMD-0385)
+    into a list of Ed25519 signature dicts: {pubkey_b58, pubkey_hex, R_hex, S_int, h_int, valid}.
     """
     if len(raw_tx) < 68:
         return []
-    num_sigs, off = read_compact_u16(raw_tx, 0)
-    if num_sigs == 0 or off + num_sigs * 64 >= len(raw_tx):
-        return []
 
-    sigs = [raw_tx[off + i * 64 : off + (i + 1) * 64] for i in range(num_sigs)]
-    msg_start = off + num_sigs * 64
-    message_bytes = raw_tx[msg_start:]
-    if len(message_bytes) < 4:
-        return []
+    # Solana Transaction v1 (SIMD-0385, live on Mainnet Sep 2026):
+    #   byte 0     : 0x81 version marker
+    #   byte 1     : num_required_signatures
+    #   byte 2     : num_readonly_signed_accounts
+    #   byte 3     : num_readonly_unsigned_accounts
+    #   bytes 4..7 : config_mask (u32 LE)
+    #   bytes 8..39: lifetime_specifier (32-byte blockhash)
+    #   byte 40    : num_instructions
+    #   byte 41    : num_addresses
+    #   bytes 42.. : inline 32-byte account keys (first num_req_sigs are signers)
+    #   tail       : num_req_sigs * 64-byte Ed25519 signatures (message = raw_tx[:-num_req_sigs*64])
+    if raw_tx[0] == 0x81:
+        num_req_sigs = raw_tx[1]
+        if num_req_sigs == 0 or len(raw_tx) < 42 + num_req_sigs * 96:
+            return []
+        num_keys = raw_tx[41]
+        msg_end = len(raw_tx) - num_req_sigs * 64
+        if num_keys < num_req_sigs or 42 + num_keys * 32 > msg_end:
+            return []
+        message_bytes = raw_tx[:msg_end]
+        sigs = [raw_tx[msg_end + i * 64 : msg_end + (i + 1) * 64] for i in range(num_req_sigs)]
+        keys_offset = 42
+        num_sigs = num_req_sigs
+    else:
+        num_sigs, off = read_compact_u16(raw_tx, 0)
+        if num_sigs == 0 or off + num_sigs * 64 >= len(raw_tx):
+            return []
 
-    # Parse message header to extract signer public keys A_0 .. A_{num_sigs-1}
-    m_off = 0
-    if message_bytes[0] & 0x80:
-        # Versioned transaction (e.g. v0 = 0x80)
-        m_off = 1
-    if m_off + 3 >= len(message_bytes):
-        return []
-    num_req_sigs = message_bytes[m_off]
-    m_off += 3  # skip (num_required_signatures, num_readonly_signed, num_readonly_unsigned)
+        sigs = [raw_tx[off + i * 64 : off + (i + 1) * 64] for i in range(num_sigs)]
+        msg_start = off + num_sigs * 64
+        message_bytes = raw_tx[msg_start:]
+        if len(message_bytes) < 4:
+            return []
 
-    num_keys, m_off = read_compact_u16(message_bytes, m_off)
-    if num_keys < num_sigs or m_off + num_keys * 32 > len(message_bytes):
-        return []
+        # Parse message header to extract signer public keys A_0 .. A_{num_sigs-1}
+        m_off = 0
+        if message_bytes[0] & 0x80:
+            # Versioned transaction (e.g. v0 = 0x80)
+            m_off = 1
+        if m_off + 3 >= len(message_bytes):
+            return []
+        num_req_sigs = message_bytes[m_off]
+        m_off += 3  # skip (num_required_signatures, num_readonly_signed, num_readonly_unsigned)
+
+        num_keys, m_off = read_compact_u16(message_bytes, m_off)
+        if num_keys < num_sigs or m_off + num_keys * 32 > len(message_bytes):
+            return []
+        keys_offset = m_off
 
     out = []
     for i in range(min(num_sigs, num_req_sigs)):
@@ -137,7 +163,7 @@ def parse_solana_raw_tx(raw_tx: bytes, verify: bool = False) -> List[Dict]:
         # Skip all-zero placeholder signatures
         if sig == b"\x00" * 64:
             continue
-        A_bytes = message_bytes[m_off + i * 32 : m_off + (i + 1) * 32]
+        A_bytes = message_bytes[keys_offset + i * 32 : keys_offset + (i + 1) * 32]
         R_bytes = sig[:32]
         S_int = int.from_bytes(sig[32:64], "little")
         h_int = ed.ed25519_challenge(R_bytes, A_bytes, message_bytes)
@@ -522,21 +548,24 @@ def fetch_slot_sigs_rpc(rpc_url: str, slot: int, verify: bool = False, max_retri
 
 def run_self_test():
     import secrets
-    print("=== SOLANA ED25519 TRANSACTION PARSER SELF-TEST (LEGACY + VERSIONED v0) ===")
+    print("=== SOLANA ED25519 TRANSACTION PARSER SELF-TEST (LEGACY + VERSIONED v0 + VERSIONED v1) ===")
     a_true = ed.clamp_scalar(secrets.randbits(256))
     a_mod = a_true % ED_L
     A_bytes = ed.encode_point(ed.point_mul(a_mod, ed.ED_B))
     A_b58 = b58encode(A_bytes)
 
-    for tx_type in ("LEGACY", "VERSIONED_V0"):
-        prefix = b"\x80" if tx_type == "VERSIONED_V0" else b""
-        # Build minimal valid Solana message: [version?] + header(1,0,1) + compact(2 keys) + A + sys_prog + blockhash + 0 instrs
-        header = bytes([1, 0, 1])
-        keys = encode_compact_u16(2) + A_bytes + (b"\x00" * 32)
+    for tx_type in ("LEGACY", "VERSIONED_V0", "VERSIONED_V1"):
         blockhash = secrets.token_bytes(32)
-        instrs = encode_compact_u16(0)
-        alt = encode_compact_u16(0) if tx_type == "VERSIONED_V0" else b""
-        msg_bytes = prefix + header + keys + blockhash + instrs + alt
+        if tx_type == "VERSIONED_V1":
+            # SIMD-0385 v1 layout: 0x81 | header(1,0,1) | config_mask(4B) | blockhash(32B) | n_ix(0) | n_keys(2) | keys | tail sigs
+            msg_bytes = bytes([0x81, 1, 0, 1]) + (b"\x00" * 4) + blockhash + bytes([0, 2]) + A_bytes + (b"\x00" * 32)
+        else:
+            prefix = b"\x80" if tx_type == "VERSIONED_V0" else b""
+            header = bytes([1, 0, 1])
+            keys = encode_compact_u16(2) + A_bytes + (b"\x00" * 32)
+            instrs = encode_compact_u16(0)
+            alt = encode_compact_u16(0) if tx_type == "VERSIONED_V0" else b""
+            msg_bytes = prefix + header + keys + blockhash + instrs + alt
 
         # Sign msg_bytes with RFC 8032 Ed25519
         r_k = secrets.randbelow(ED_L - 1) + 1
@@ -545,7 +574,7 @@ def run_self_test():
         S_true = (r_k + h_true * a_mod) % ED_L
         sig_64 = R_bytes + S_true.to_bytes(32, "little")
 
-        raw_tx = encode_compact_u16(1) + sig_64 + msg_bytes
+        raw_tx = (msg_bytes + sig_64) if tx_type == "VERSIONED_V1" else (encode_compact_u16(1) + sig_64 + msg_bytes)
         parsed = parse_solana_raw_tx(raw_tx, verify=True)
         assert len(parsed) == 1, f"{tx_type}: expected 1 sig"
         rec = parsed[0]
