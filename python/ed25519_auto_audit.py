@@ -392,13 +392,9 @@ def check_h41_near_cdiv_ed(data: Dict, noise_bits: int = 16) -> Optional[Tuple[i
         W_t = ED_L // 2
         M[m + 1, m + 1] = W_t
         LLL.reduction(M)
-        for row in M:
-            w = int(row[m + 1])
-            if abs(w) == W_t:
-                sgn = 1 if w > 0 else -1
-                a_cand = (sgn * int(row[m])) % ED_L
-                if verify_ed25519_key(a_cand, data, 4):
-                    return a_cand, name, C
+        hit = adv.bdd_predicate_search_ed(M, m, 1, W_t, 0, data, verify_ed25519_key, mode="unclamped")
+        if hit is not None:
+            return hit, name, C
     return None
 
 
@@ -428,13 +424,11 @@ def irls_huber_msb_ed(t_list: List[int], u_list: List[int], data: Dict, n_restar
             W_t = ED_L // 2
             M[sub_m + 1, sub_m + 1] = W_t
             LLL.reduction(M)
-            for row in M:
-                w = int(row[sub_m + 1])
-                if abs(w) == W_t:
-                    sgn = 1 if w > 0 else -1
-                    a_cand = (sgn * int(row[sub_m])) % ED_L
-                    if verify_ed25519_key(a_cand, data, 4):
-                        return a_cand, bits
+            hit = adv.bdd_predicate_search_ed(
+                M, sub_m, 1, W_t, 0, data, verify_ed25519_key, mode="unclamped", enable_enum=False
+            )
+            if hit is not None:
+                return hit, bits
     return None
 
 
@@ -464,14 +458,10 @@ def run_gpu_ransac_cdiv_ed(
             W_t = ED_L // 2
             M[m + 1, m + 1] = W_t
             LLL.reduction(M)
-            for row in M:
-                w = int(row[m + 1])
-                if abs(w) == W_t:
-                    sgn = 1 if w > 0 else -1
-                    a_cand = (sgn * int(row[m])) % ED_L
-                    if verify_ed25519_key(a_cand, data, 4):
-                        r0_e = ((u_l[0] + t_l[0] * a_cand) % ED_L) % c_val
-                        return a_cand, name, r0_e
+            hit = adv.bdd_predicate_search_ed(M, m, 1, W_t, 0, data, verify_ed25519_key, mode="unclamped")
+            if hit is not None:
+                r0_e = ((u_l[0] + t_l[0] * hit) % ED_L) % c_val
+                return hit, name, r0_e
             continue
 
         c_bits = math.log2(c_val)
@@ -904,30 +894,10 @@ def solve_msb_bkz_ed(t_list: List[int], u_list: List[int], data: Dict, d_approx:
             M[m_use + 1, m_use + 1] = W_t
             LLL.reduction(M)
             BKZ.reduction(M, BKZ.Param(block_size=24, max_loops=2, float_type="ld"))
-            # Direct short-vector check
-            for row in M:
-                w = int(row[m_use + 1])
-                if abs(w) == W_t:
-                    sgn = 1 if w > 0 else -1
-                    d_delta = sgn * (int(row[m_use]) // W_d)
-                    a_cand = (CLAMP_CENTER + 8 * d_delta) % ED_L if mode == "clamped" else (d_approx + d_delta) % ED_L
-                    if verify_ed25519_key(a_cand, data, 4):
-                        return a_cand, bits
-            # N45: Pairwise short-vector polish (checks v_i +/- v_j among top 12 rows!)
-            top_r = min(12, dim)
-            for ri in range(top_r):
-                wi = int(M[ri, m_use + 1])
-                di = int(M[ri, m_use])
-                for rj in range(ri + 1, top_r):
-                    wj = int(M[rj, m_use + 1])
-                    dj = int(M[rj, m_use])
-                    for comb_w, comb_d in ((wi + wj, di + dj), (wi - wj, di - dj)):
-                        if abs(comb_w) == W_t:
-                            sgn = 1 if comb_w > 0 else -1
-                            d_delta = sgn * (comb_d // W_d)
-                            a_cand = (CLAMP_CENTER + 8 * d_delta) % ED_L if mode == "clamped" else (d_approx + d_delta) % ED_L
-                            if verify_ed25519_key(a_cand, data, 4):
-                                return a_cand, bits
+            # Albrecht-Heninger (EUROCRYPT 2021) BDD-with-Predicate (basis + pairwise + fpylll.Enumeration)
+            hit = adv.bdd_predicate_search_ed(M, m_use, W_d, W_t, d_approx, data, verify_ed25519_key, mode=mode)
+            if hit is not None:
+                return hit, bits
     return None
 
 
@@ -971,15 +941,10 @@ def solve_small_cdiv_ed(t_list: List[int], u_list: List[int], data: Dict, d_appr
             M[m_diff + 1, m_diff + 1] = W_t
             LLL.reduction(M)
             BKZ.reduction(M, BKZ.Param(block_size=24, max_loops=2, float_type="ld"))
-            for row in M:
-                w = int(row[m_diff + 1])
-                if abs(w) == W_t:
-                    sgn = 1 if w > 0 else -1
-                    d_delta = sgn * (int(row[m_diff]) // W_d)
-                    a_cand = (d_approx + d_delta) % ED_L
-                    if verify_ed25519_key(a_cand, data, 4):
-                        r0_est = ((sub_u[0] + sub_t[0] * a_cand) % ED_L) % C
-                        return a_cand, C, r0_est
+            hit = adv.bdd_predicate_search_ed(M, m_diff, W_d, W_t, d_approx, data, verify_ed25519_key, mode="shifted")
+            if hit is not None:
+                r0_est = ((sub_u[0] + sub_t[0] * hit) % ED_L) % C
+                return hit, C, r0_est
     return None
 
 
@@ -1000,8 +965,8 @@ def run_ed25519_audit(
     data = ed.load_ed25519_file(csv_path)
     n = data["count"]
     print(f"[1/3] Loaded {n} valid unique Ed25519 signatures (skipped {data['skipped']}).")
-    if n < 5:
-        print("ERROR: Too few signatures.")
+    if n < 4:
+        print("ERROR: Too few signatures (need >= 4).")
         return None
 
     def _report_hit(a_mod: int, method: str, extra: str = "") -> int:
@@ -1088,6 +1053,11 @@ def run_ed25519_audit(
     per_res = adv.check_periodic_ring_pool_ed(data, verify_ed25519_key)
     if per_res is not None:
         return _report_hit(per_res[0], per_res[1])
+
+    # Breitner-Heninger (2019) Fast LLL + Albrecht-Heninger (2021) BDD-with-Predicate Pre-Filter (4..24 sigs, <15 ms!)
+    bh_res = adv.check_breitner_heninger_fast_lll_ed(data, verify_ed25519_key)
+    if bh_res is not None:
+        return _report_hit(bh_res[0], bh_res[1])
 
     # N38/N39: Fast O(n) Bitwise Entropy / Stuck Bits & Lag-1..8 Autocorrelation
     stat_res = adv.check_bit_entropy_and_autocorr_ed(data)

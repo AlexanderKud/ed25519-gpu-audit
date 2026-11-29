@@ -96,7 +96,7 @@ def run_all_tests():
         print(f"  [PASS {passed:02d}] {name:<34s} | {dt*1000:7.1f} ms | {detail}")
 
     print("================================================================================")
-    print(" Ed25519 Advanced Hypotheses — 35-Case Zero-Knowledge Verification Suite")
+    print(" Ed25519 Advanced Hypotheses — 38-Case Zero-Knowledge Verification Suite")
     print("================================================================================")
 
     # 1. CLEAN CONTROL (0 false positives across ALL detectors!)
@@ -114,6 +114,7 @@ def run_all_tests():
     assert adv.check_algebraic_prng_ed(d_clean, ea.verify_ed25519_key) is None
     assert adv.check_periodic_ring_pool_ed(d_clean, ea.verify_ed25519_key) is None
     assert adv.check_duplicate_s_ed(d_clean, ea.verify_ed25519_key) == (None, [])
+    assert adv.check_breitner_heninger_fast_lll_ed(d_clean, ea.verify_ed25519_key) is None
     assert not adv.check_bit_entropy_and_autocorr_ed(d_clean)["anomaly"]
     _ok("01_CLEAN_CONTROL", "0 false positives across all solvers", time.perf_counter() - t0)
 
@@ -509,6 +510,30 @@ def run_all_tests():
     )
     assert res_het is not None and res_het[0] == a_mod, f"N46 failed: {res_het}"
     _ok("35_N46_HETEROSCEDASTIC_HNP", res_het[1], time.perf_counter() - t0)
+
+    # 36. Breitner-Heninger Fast LLL (4 signatures, 128-bit UUIDv4/MD5 nonce -> <15 ms!)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    rs_bh4 = [secrets.randbelow((ED_L >> 128) - 1) + 1 for _ in range(4)]
+    res_bh4 = adv.check_breitner_heninger_fast_lll_ed(_make_dataset(a_mod, rs_bh4), ea.verify_ed25519_key)
+    assert res_bh4 is not None and res_bh4[0] == a_mod, f"BH-4sig failed: {res_bh4}"
+    _ok("36_BREITNER_HENINGER_4SIG_128B", res_bh4[1], time.perf_counter() - t0)
+
+    # 37. Breitner-Heninger Fast LLL (12 signatures, 32-bit MSB leak -> <20 ms!)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    rs_bh12 = [secrets.randbelow((ED_L >> 32) - 1) + 1 for _ in range(12)]
+    res_bh12 = adv.check_breitner_heninger_fast_lll_ed(_make_dataset(a_mod, rs_bh12), ea.verify_ed25519_key)
+    assert res_bh12 is not None and res_bh12[0] == a_mod, f"BH-12sig failed: {res_bh12}"
+    _ok("37_BREITNER_HENINGER_12SIG_32B", res_bh12[1], time.perf_counter() - t0)
+
+    # 38. Albrecht-Heninger BDD-with-Predicate (18 signatures, 16-bit MSB leak -> LLL + Enumeration!)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    rs_bh18 = [secrets.randbelow((ED_L >> 16) - 1) + 1 for _ in range(18)]
+    res_bh18 = adv.check_breitner_heninger_fast_lll_ed(_make_dataset(a_mod, rs_bh18), ea.verify_ed25519_key)
+    assert res_bh18 is not None and res_bh18[0] == a_mod, f"AH-BDD-18sig failed: {res_bh18}"
+    _ok("38_ALBRECHT_HENINGER_BDD_18SIG", res_bh18[1], time.perf_counter() - t0)
 
     print("================================================================================")
     print(f" ALL {passed}/{total} ZERO-KNOWLEDGE ADVANCED ED25519 TESTS PASSED in {time.perf_counter()-t_start:.2f}s!")
