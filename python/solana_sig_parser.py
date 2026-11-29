@@ -292,60 +292,192 @@ def parse_offline_file(path: str, verify: bool = False) -> List[Dict]:
     return records
 
 
-def fetch_address_sigs_rpc(
+def rpc_batch_call(
+    rpc_url: str,
+    calls: List[Tuple[str, list]],
+    timeout: float = 30.0,
+    max_retries: int = 6,
+    base_backoff: float = 1.0,
+) -> List[Optional[dict]]:
+    """Send a JSON-RPC batch of calls in ONE HTTP request with 429/5xx backoff."""
+    if not calls:
+        return []
+    if len(calls) == 1:
+        return [rpc_call(rpc_url, calls[0][0], calls[0][1], timeout=timeout, max_retries=max_retries, base_backoff=base_backoff)]
+    payload_arr = [
+        {"jsonrpc": "2.0", "id": i, "method": m, "params": p}
+        for i, (m, p) in enumerate(calls)
+    ]
+    payload = json.dumps(payload_arr).encode("utf-8")
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            rpc_url, data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "ed25519-gpu-audit/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_resp = json.loads(resp.read().decode("utf-8"))
+            if isinstance(raw_resp, list):
+                results: List[Optional[dict]] = [None] * len(calls)
+                rate_limited = False
+                for item in raw_resp:
+                    idx = item.get("id")
+                    if not isinstance(idx, int) or not (0 <= idx < len(calls)):
+                        continue
+                    if "error" in item:
+                        err_s = str(item["error"]).lower()
+                        if "429" in err_s or "rate" in err_s or "too many" in err_s:
+                            rate_limited = True
+                    else:
+                        results[idx] = item.get("result")
+                if rate_limited and attempt < max_retries:
+                    wait_s = min(30.0, base_backoff * (2.0 ** attempt))
+                    print(f"  [BATCH 429] retry {attempt + 1}/{max_retries} in {wait_s:.1f}s...")
+                    time.sleep(wait_s)
+                    continue
+                return results
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 502, 503, 504) and attempt < max_retries:
+                ra = e.headers.get("Retry-After") if e.headers else None
+                try:
+                    wait_s = float(ra) if ra else (base_backoff * (2.0 ** attempt))
+                except ValueError:
+                    wait_s = base_backoff * (2.0 ** attempt)
+                wait_s = max(0.5, min(60.0, wait_s))
+                print(f"  [BATCH HTTP {e.code}] retry {attempt + 1}/{max_retries} in {wait_s:.1f}s...")
+                time.sleep(wait_s)
+                continue
+            break
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt < max_retries:
+                wait_s = min(30.0, base_backoff * (2.0 ** attempt))
+                time.sleep(wait_s)
+                continue
+            break
+    # Fallback to individual calls if batching is rejected by RPC
+    out: List[Optional[dict]] = []
+    for m, p in calls:
+        try:
+            out.append(rpc_call(rpc_url, m, p, timeout=timeout, max_retries=max_retries, base_backoff=base_backoff))
+        except Exception:
+            out.append(None)
+    return out
+
+
+def stream_address_sigs_rpc(
     rpc_url: str,
     address: str,
-    limit: int = 200,
-    delay_s: float = 0.25,
+    out_file: str = "",
+    out_dir: str = "",
+    limit: int = 0,
+    chunk_size: int = 100,
+    batch_size: int = 20,
+    delay_s: float = 0.15,
     verify: bool = False,
     max_retries: int = 6,
     all_signers: bool = False,
-) -> List[Dict]:
-    """Fetch up to `limit` transactions for `address` via Solana JSON-RPC and extract (R, S, h)."""
-    sig_infos = []
+    no_resume: bool = False,
+) -> Tuple[int, int]:
+    """
+    Streaming, chunked, crash-safe Solana address downloader:
+      - Fetches `chunk_size` tx signatures at a time (never hangs on large --limit!).
+      - Downloads raw transactions in JSON-RPC batches of `batch_size`.
+      - Immediately appends & flushes parsed (R, S, h) rows to disk after EVERY chunk.
+      - Saves resume cursor (`<dest>.cursor.json`) so Ctrl+C / restart resumes seamlessly.
+      - `limit == 0` means download ALL available history until exhausted.
+    """
+    dest_base = out_file if out_file else os.path.join(out_dir, f"{address}.cursor")
+    cursor_path = dest_base + ".cursor.json"
     before = None
-    while len(sig_infos) < limit:
-        batch_lim = min(1000, limit - len(sig_infos))
-        cfg = {"limit": batch_lim}
+    total_txs = 0
+    total_saved = 0
+    total_parsed = 0
+
+    if not no_resume and os.path.isfile(cursor_path):
+        try:
+            with open(cursor_path, "r", encoding="utf-8") as cf:
+                c_obj = json.load(cf)
+            before = c_obj.get("before")
+            total_txs = int(c_obj.get("total_txs", 0))
+            total_saved = int(c_obj.get("total_saved", 0))
+            print(f"[RESUME] Continuing from cursor {str(before)[:16]}... (already fetched {total_txs} txs, saved {total_saved} sigs)")
+        except Exception:
+            before = None
+
+    if out_file:
+        os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
+        if not os.path.exists(out_file) or no_resume:
+            with open(out_file, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(["R", "S", "h"])
+
+    lim_str = "ALL" if limit <= 0 else str(limit)
+    print(f"[STREAM] Downloading {address} | limit={lim_str} | chunk={chunk_size} | batch={batch_size} | delay={delay_s}s")
+
+    while limit <= 0 or total_txs < limit:
+        page_lim = chunk_size if limit <= 0 else min(chunk_size, limit - total_txs)
+        cfg = {"limit": min(1000, page_lim)}
         if before:
             cfg["before"] = before
-        res = rpc_call(rpc_url, "getSignaturesForAddress", [address, cfg], max_retries=max_retries)
-        if not res:
+        sig_infos = rpc_call(rpc_url, "getSignaturesForAddress", [address, cfg], max_retries=max_retries)
+        if not sig_infos:
+            print("[STREAM] Reached end of transaction history.")
             break
-        sig_infos.extend(res)
-        before = res[-1]["signature"]
-        if len(res) < batch_lim:
-            break
-        time.sleep(delay_s)
 
-    print(f"[RPC] Fetched {len(sig_infos)} transaction signatures for {address}. Downloading raw txs...")
-    records: List[Dict] = []
-    total_parsed = 0
-    for idx, info in enumerate(sig_infos, 1):
-        tx_sig = info["signature"]
-        try:
-            tx_res = rpc_call(
-                rpc_url, "getTransaction",
-                [tx_sig, {"encoding": "base64", "maxSupportedTransactionVersion": 1}],
-                max_retries=max_retries,
-            )
-            if tx_res and isinstance(tx_res.get("transaction"), list):
-                raw = base64.b64decode(tx_res["transaction"][0])
-                recs = parse_solana_raw_tx(raw, verify=verify)
-                total_parsed += len(recs)
-                if all_signers:
-                    records.extend(recs)
-                else:
-                    records.extend(r for r in recs if r["pubkey_b58"] == address)
-        except Exception as e:
-            print(f"  [WARN] tx {tx_sig[:12]}... skipped: {e}")
-        if idx % 25 == 0 or idx == len(sig_infos):
-            print(f"  [PROGRESS] {idx}/{len(sig_infos)} txs -> {len(records)} matched (total parsed signers: {total_parsed})")
-        time.sleep(delay_s)
-    if total_parsed > 0 and len(records) == 0 and not all_signers:
+        chunk_records: List[Dict] = []
+        tx_sigs = [info["signature"] for info in sig_infos]
+        for b_start in range(0, len(tx_sigs), max(1, batch_size)):
+            b_sigs = tx_sigs[b_start : b_start + max(1, batch_size)]
+            calls = [
+                ("getTransaction", [ts, {"encoding": "base64", "maxSupportedTransactionVersion": 1}])
+                for ts in b_sigs
+            ]
+            res_list = rpc_batch_call(rpc_url, calls, max_retries=max_retries)
+            for tx_res in res_list:
+                if tx_res and isinstance(tx_res.get("transaction"), list):
+                    try:
+                        raw = base64.b64decode(tx_res["transaction"][0])
+                        recs = parse_solana_raw_tx(raw, verify=verify)
+                        if verify:
+                            recs = [r for r in recs if r["valid"]]
+                        total_parsed += len(recs)
+                        if all_signers:
+                            chunk_records.extend(recs)
+                        else:
+                            chunk_records.extend(r for r in recs if r["pubkey_b58"] == address)
+                    except Exception:
+                        continue
+            if delay_s > 0:
+                time.sleep(delay_s)
+
+        # Immediately flush this chunk to disk!
+        if chunk_records:
+            if out_file:
+                with open(out_file, "a", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    for r in chunk_records:
+                        w.writerow([r["R_hex"], hex(r["S_int"]), hex(r["h_int"])])
+            elif out_dir:
+                write_grouped_csvs(chunk_records, out_dir=out_dir)
+
+        total_txs += len(sig_infos)
+        total_saved += len(chunk_records)
+        before = sig_infos[-1]["signature"]
+
+        # Save crash-safe resume cursor after every chunk
+        with open(cursor_path + ".tmp", "w", encoding="utf-8") as cf:
+            json.dump({"before": before, "total_txs": total_txs, "total_saved": total_saved}, cf)
+        os.replace(cursor_path + ".tmp", cursor_path)
+
+        print(f"  [CHUNK SAVED] txs={total_txs} (+{len(sig_infos)}) | saved_sigs={total_saved} (+{len(chunk_records)}) | total_parsed={total_parsed}", flush=True)
+        if len(sig_infos) < cfg["limit"]:
+            print("[STREAM] Reached end of transaction history.")
+            break
+
+    if total_parsed > 0 and total_saved == 0 and not all_signers:
         print(f"  [INFO] Parsed {total_parsed} valid signer(s), but 0 were signed by {address} "
-              f"(likely incoming-only txs, PDA, or program account; use --all-signers to keep all signers).")
-    return records
+              f"(likely incoming-only txs, PDA, or program account; use --all-signers --out-dir ./sol_sigs).")
+    return total_saved, total_txs
 
 
 def fetch_slot_sigs_rpc(rpc_url: str, slot: int, verify: bool = False, max_retries: int = 6) -> List[Dict]:
@@ -439,9 +571,12 @@ def main():
     ap.add_argument("--rpc", type=str, default="", help="Solana JSON-RPC URL (default: auto-loads HELIUS_RPC from .env/env)")
     ap.add_argument("--address", type=str, default="", help="Base58 Solana signer pubkey to fetch/filter")
     ap.add_argument("--slot", type=int, default=-1, help="Solana block slot number to parse via getBlock")
-    ap.add_argument("--limit", type=int, default=200, help="Max transactions to fetch for --address (default: 200)")
-    ap.add_argument("--delay", type=float, default=0.25, help="Delay between RPC requests in seconds (default: 0.25)")
+    ap.add_argument("--limit", type=int, default=0, help="Max transactions to fetch for --address (0 = ALL history in chunks)")
+    ap.add_argument("--chunk-size", type=int, default=100, help="Transactions per saved chunk (default: 100)")
+    ap.add_argument("--batch-size", type=int, default=20, help="getTransaction calls per JSON-RPC HTTP batch (default: 20)")
+    ap.add_argument("--delay", type=float, default=0.15, help="Delay between RPC batches in seconds (default: 0.15)")
     ap.add_argument("--retries", type=int, default=6, help="Max retries with exponential backoff on HTTP 429/5xx (default: 6)")
+    ap.add_argument("--no-resume", action="store_true", help="Ignore existing .cursor.json and start from newest tx")
     ap.add_argument("--out", type=str, default="", help="Output single CSV path (R,S,h)")
     ap.add_argument("--out-dir", type=str, default="", help="Output directory for per-signer CSVs")
     ap.add_argument("--verify", action="store_true", help="Cryptographically verify every parsed signature ([S]B == R+[h]A)")
@@ -458,14 +593,27 @@ def main():
         if args.rpc:
             print("[ENV] Loaded RPC URL from environment / .env")
 
+    if args.rpc and args.address and not args.file:
+        out_f = args.out
+        out_d = args.out_dir
+        if not out_f and not out_d:
+            if args.all_signers:
+                out_d = f"sol_sigs_{args.address[:8]}"
+            else:
+                out_f = f"{args.address}.csv"
+        n_saved, n_txs = stream_address_sigs_rpc(
+            args.rpc, args.address, out_file=out_f, out_dir=out_d,
+            limit=args.limit, chunk_size=args.chunk_size, batch_size=args.batch_size,
+            delay_s=args.delay, verify=args.verify, max_retries=args.retries,
+            all_signers=args.all_signers, no_resume=args.no_resume,
+        )
+        dest = os.path.abspath(out_f if out_f else out_d)
+        print(f"[DONE] Streamed {n_txs} txs -> saved {n_saved} Ed25519 (R, S, h) signatures -> {dest}")
+        return
+
     records: List[Dict] = []
     if args.file:
         records = parse_offline_file(args.file, verify=args.verify)
-    elif args.rpc and args.address:
-        records = fetch_address_sigs_rpc(
-            args.rpc, args.address, limit=args.limit, delay_s=args.delay,
-            verify=args.verify, max_retries=args.retries, all_signers=args.all_signers,
-        )
     elif args.rpc and args.slot >= 0:
         records = fetch_slot_sigs_rpc(args.rpc, args.slot, verify=args.verify, max_retries=args.retries)
     else:
