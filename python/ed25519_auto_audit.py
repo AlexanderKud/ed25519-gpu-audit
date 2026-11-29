@@ -45,6 +45,7 @@ if SCRIPT_DIR not in sys.path:
 
 import ed25519_math as ed
 import ed25519_advanced_hypotheses as adv
+import ed25519_x100_solvers as x100
 import toroidal_topo_chaos as ttc
 
 ED_L = ed.ED_L
@@ -1060,6 +1061,23 @@ def run_ed25519_audit(
         sl_res = adv.check_slot_correlated_nonce_ed(data, data["slot_list"], verify_ed25519_key)
         if sl_res is not None:
             return _report_hit(sl_res[0], sl_res[1])
+
+    # X1-X100: Extended Direct, Point-Relation, Chained-Nonce, Weak-Key & Algebraic PRNG Solvers
+    x_hit, x_warns = x100.check_x100_direct_and_point_solvers_ed(data, verify_ed25519_key)
+    if x_warns:
+        print("  [ED25519 X100 WARNINGS] " + " | ".join(x_warns))
+    if x_hit is not None:
+        return _report_hit(x_hit[0], x_hit[1])
+
+    x_alg = x100.check_x100_algebraic_prngs_ed(data, verify_ed25519_key)
+    if x_alg is not None:
+        return _report_hit(x_alg[0], x_alg[1])
+
+    x_info = x100.check_x100_info_theory_audit_ed(data)
+    if x_info["anomaly"]:
+        msg_xi = " | ".join(x_info["flags"])
+        print(f"  [ED25519 INFO-THEORY ALERT X70-X80] {msg_xi}")
+        append_hit_log(suspects_log, csv_path, "ED25519_INFO_X70_X80", msg_xi)
 
     # Breitner-Heninger (2019) Fast LLL + Albrecht-Heninger (2021) BDD-with-Predicate Pre-Filter (4..24 sigs, <15 ms!)
     bh_res = adv.check_breitner_heninger_fast_lll_ed(data, verify_ed25519_key)
