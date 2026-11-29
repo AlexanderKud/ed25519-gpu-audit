@@ -379,16 +379,21 @@ def analyze_directory_files(
     if not items:
         return {"mode": "files", "items": [], "n_clusters": 0, "n_anomalies": 0}
 
-    ref_n = int(np.median(counts))
-    model = CleanReferenceModel(ref_n=ref_n, modulus=modulus, r_modulus=r_modulus, low_s_aware=low_s_aware)
+    model_cache: Dict[int, CleanReferenceModel] = {}
+    def _get_model(cnt: int) -> CleanReferenceModel:
+        b = 64 if cnt < 96 else (128 if cnt < 192 else (256 if cnt < 384 else 512))
+        if b not in model_cache:
+            model_cache[b] = CleanReferenceModel(ref_n=b, modulus=modulus, r_modulus=r_modulus, low_s_aware=low_s_aware)
+        return model_cache[b]
+
     X = np.vstack(feats)
-    Z = model.transform(X)
+    Z = np.vstack([_get_model(items[i]["count"]).transform(X[i : i + 1]) for i in range(len(items))])
     coords, labels = cluster_feature_matrix(Z, dist_thresh=dist_thresh)
 
     # Nearest structural twin for each file
     Z_cl = np.clip(Z, -15.0, 15.0)
     for i, it in enumerate(items):
-        sc = model.score_one(X[i])
+        sc = _get_model(it["count"]).score_one(X[i])
         it["anomaly_score"] = sc["anomaly_score"]
         it["mahal_z"] = sc["mahal_z"]
         it["is_anomaly"] = sc["is_anomaly"]
@@ -404,6 +409,7 @@ def analyze_directory_files(
         else:
             it["nearest_twin"] = "-"
 
+    ref_n = int(np.median(counts))
     return {
         "mode": "files",
         "items": items,
