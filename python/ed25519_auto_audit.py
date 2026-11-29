@@ -904,17 +904,30 @@ def solve_msb_bkz_ed(t_list: List[int], u_list: List[int], data: Dict, d_approx:
             M[m_use + 1, m_use + 1] = W_t
             LLL.reduction(M)
             BKZ.reduction(M, BKZ.Param(block_size=24, max_loops=2, float_type="ld"))
+            # Direct short-vector check
             for row in M:
                 w = int(row[m_use + 1])
                 if abs(w) == W_t:
                     sgn = 1 if w > 0 else -1
                     d_delta = sgn * (int(row[m_use]) // W_d)
-                    if mode == "clamped":
-                        a_cand = (CLAMP_CENTER + 8 * d_delta) % ED_L
-                    else:
-                        a_cand = (d_approx + d_delta) % ED_L
+                    a_cand = (CLAMP_CENTER + 8 * d_delta) % ED_L if mode == "clamped" else (d_approx + d_delta) % ED_L
                     if verify_ed25519_key(a_cand, data, 4):
                         return a_cand, bits
+            # N45: Pairwise short-vector polish (checks v_i +/- v_j among top 12 rows!)
+            top_r = min(12, dim)
+            for ri in range(top_r):
+                wi = int(M[ri, m_use + 1])
+                di = int(M[ri, m_use])
+                for rj in range(ri + 1, top_r):
+                    wj = int(M[rj, m_use + 1])
+                    dj = int(M[rj, m_use])
+                    for comb_w, comb_d in ((wi + wj, di + dj), (wi - wj, di - dj)):
+                        if abs(comb_w) == W_t:
+                            sgn = 1 if comb_w > 0 else -1
+                            d_delta = sgn * (comb_d // W_d)
+                            a_cand = (CLAMP_CENTER + 8 * d_delta) % ED_L if mode == "clamped" else (d_approx + d_delta) % ED_L
+                            if verify_ed25519_key(a_cand, data, 4):
+                                return a_cand, bits
     return None
 
 
@@ -1028,14 +1041,17 @@ def run_ed25519_audit(
     if kf_res is not None:
         return _report_hit(kf_res[0], kf_res[1])
 
-    # N12/N14/N17-N20/H28/N34: Ed25519 Implementation Bug Audit + N23 Output S Bit-Fault
+    # N12/N14/N17-N20/H28/N34: Ed25519 Implementation Bug Audit + N23 Output S Bit-Fault + N28 Duplicate S
     impl_hit, impl_warns = adv.check_ed25519_impl_bugs(data, verify_ed25519_key)
     s_flt_warns = adv.check_output_s_bit_fault_ed(data)
-    impl_warns = impl_warns + s_flt_warns
+    dup_s_hit, dup_s_warns = adv.check_duplicate_s_ed(data, verify_ed25519_key)
+    impl_warns = impl_warns + s_flt_warns + dup_s_warns
     if impl_warns:
         print("  [ED25519 IMPL WARNINGS] " + " | ".join(impl_warns))
     if impl_hit is not None:
         return _report_hit(impl_hit[0], impl_hit[1])
+    if dup_s_hit is not None:
+        return _report_hit(dup_s_hit[0], dup_s_hit[1])
 
     # N25/N26/N27: Edwards Point Relations (R_j = -R_i, [2]R_i, [3]R_i, R_i + R_j)
     pr_res = adv.check_point_relations_ed(data, verify_ed25519_key)
@@ -1065,10 +1081,13 @@ def run_ed25519_audit(
     if lcg_res is not None:
         return _report_hit(lcg_res[1], lcg_res[0], lcg_res[2])
 
-    # H6/N1/N2/N3/N4/N5/N6/N9/N42: Algebraic PRNGs (Cantor-Zassenhaus mod L)
+    # H6/N1/N2/N3/N4/N5/N6/N9/N10/N42: Algebraic PRNGs (Cantor-Zassenhaus mod L) + N8 Periodic Ring Pool
     alg_res = adv.check_algebraic_prng_ed(data, verify_ed25519_key)
     if alg_res is not None:
         return _report_hit(alg_res[0], alg_res[1])
+    per_res = adv.check_periodic_ring_pool_ed(data, verify_ed25519_key)
+    if per_res is not None:
+        return _report_hit(per_res[0], per_res[1])
 
     # N38/N39: Fast O(n) Bitwise Entropy / Stuck Bits & Lag-1..8 Autocorrelation
     stat_res = adv.check_bit_entropy_and_autocorr_ed(data)

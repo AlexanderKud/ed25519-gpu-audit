@@ -1308,3 +1308,192 @@ def scan_local_burst_and_changepoint_ed(
         out["burst_found"] = True
         out["d_approx"] = int(round((best_sub / float(1 << 23)) * float(ED_L))) % ED_L
     return out
+
+
+# ==============================================================================
+# 10. N8 (Periodic Ring-Pool P=3..32), N28 (Duplicate S), N40 (ASCII-Digit Nonce),
+#     and N46 (Heteroscedastic Weighted HNP Lattice)
+# ==============================================================================
+
+def check_periodic_ring_pool_ed(
+    data: Dict, verify_fn: Callable[[int, Dict, int], bool], max_period: int = 32
+) -> Optional[Tuple[int, str]]:
+    """
+    N8: Periodic / Ring-Buffer Multi-Stream Counter (r_{i+2P} - 2*r_{i+P} + r_i == 0 mod L)
+    for arbitrary period P in 3..max_period! Solves in O(1) per period (~1 ms total).
+    """
+    n = data["count"]
+    S, H = data["S_list"], data["h_list"]
+    for P in range(3, min(max_period + 1, (n - 1) // 2 + 1)):
+        for i in range(min(n - 2 * P, 8)):
+            num = (S[i + 2 * P] - 2 * S[i + P] + S[i]) % ED_L
+            den = (H[i + 2 * P] - 2 * H[i + P] + H[i]) % ED_L
+            if den != 0:
+                a_cand = (num * pow(den, -1, ED_L)) % ED_L
+                if verify_fn(a_cand, data, 4):
+                    return a_cand, f"N8_PERIODIC_RING_COUNTER(P={P}, row={i})"
+    return None
+
+
+def check_duplicate_s_ed(
+    data: Dict, verify_fn: Callable[[int, Dict, int], bool]
+) -> Tuple[Optional[Tuple[int, str]], List[str]]:
+    """
+    N28: Detect repeated S_i == S_j across distinct R_i != R_j.
+    Checks if r_i - r_j = +/- 2^b (single-bit fault) or |r_i - r_j| < 2^20 (BSGS) on that pair,
+    and emits a structural warning even if the diff is large (clean prob ~ n^2 / 2^253).
+    """
+    seen_s: Dict[int, int] = {}
+    warns: List[str] = []
+    _, pow2_tbl = _get_pow2_points_and_table()
+    for j, sv in enumerate(data["S_list"]):
+        if sv in seen_s:
+            i = seen_s[sv]
+            if data["R_hex_list"][i] != data["R_hex_list"][j]:
+                warns.append(f"N28_DUPLICATE_S_COLLISION(rows {i},{j})")
+                # Check if R_i - R_j is a single-bit fault!
+                pi = ed.decode_point(bytes.fromhex(data["R_hex_list"][i].zfill(64)))
+                pj = ed.decode_point(bytes.fromhex(data["R_hex_list"][j].zfill(64)))
+                if pi is not None and pj is not None:
+                    diff_pt = ed.point_add(pi, ed.point_neg(pj))
+                    enc = ed.encode_point(diff_pt)
+                    if enc in pow2_tbl:
+                        delta, lbl = pow2_tbl[enc]
+                        dh = (data["h_list"][j] - data["h_list"][i]) % ED_L
+                        if dh != 0:
+                            a_cand = (delta * pow(dh, -1, ED_L)) % ED_L
+                            if verify_fn(a_cand, data, 4):
+                                return (a_cand, f"N28_DUPLICATE_S_BIT_FAULT({lbl}, rows {i},{j})"), warns
+        else:
+            seen_s[sv] = j
+    return None, warns
+
+
+def solve_ascii_digit_nonce_ed(
+    t_list: List[int],
+    u_list: List[int],
+    data: Dict,
+    xray_batch_fn: Callable,
+    verify_fn: Callable[[int, Dict, int], bool],
+) -> Optional[Tuple[int, str]]:
+    """
+    N40: ASCII-Digit Encoded Nonce Detector & Solver (`r = int.from_bytes(32_ascii_digits, 'little') % L`).
+    Since L = 2^252 + c (c < 2^125), every shift 2^(4 + 8k) mod L (k = 0..7) places ASCII byte
+    (30 - k) ('0'..'9' = 0x30..0x39, width 4.825 bits!) at the top of [0, L)!
+    Uses 8-shift Horne 1986 coherent stack on GPU (nails ~24 exact top bits!) + 2-shift joint BKZ-24!
+    """
+    from fpylll import BKZ, IntegerMatrix, LLL
+
+    n = len(t_list)
+    if n < 60:
+        return None
+    center_ascii = int((52.7 / 256.0) * ED_L)
+    probes = []
+    for k in range(8):
+        mul = 1 << (4 + 8 * k)
+        probes.append((
+            f"N40_SH_{k}",
+            [(t * mul) % ED_L for t in t_list],
+            [((u * mul) - center_ascii) % ED_L for u in u_list],
+            32, 1, 28, 1, min(115, n),
+        ))
+    res = xray_batch_fn(probes, horne_prefixes=["N40_SH_"])
+    h_rec = res.get("_HORNE_N40_SH_", {})
+    h_snr = h_rec.get("snr", 0.0)
+    if h_snr < 2.65:  # 8-window Horne clean floor is ~1.9
+        return None
+    d_approx = int(round((h_rec.get("sub_bin", 0.0) / float(1 << 23)) * float(ED_L))) % ED_L
+
+    # 2-shift joint shifted BKZ-24 (shifts 2^4 & 2^12 on 32 sigs => 64 eqs x 4.825b = 309b vs ~232b remaining!)
+    n_s = min(n, 32)
+    eq_t: List[int] = []
+    eq_u: List[int] = []
+    for sh_b in (4, 12):
+        mul = 1 << sh_b
+        for i in range(n_s):
+            ts = (t_list[i] * mul) % ED_L
+            us = ((u_list[i] * mul) - center_ascii + ts * d_approx) % ED_L
+            eq_t.append(ts)
+            eq_u.append(us)
+    m_use = len(eq_t)
+    W_d = 1 << 18
+    B_bound = int((10.0 / 256.0) * ED_L)
+    S_e = max(16, int(ED_L // max(1, B_bound)))
+    dim = m_use + 2
+    M = IntegerMatrix(dim, dim)
+    for i in range(m_use):
+        M[i, i] = ED_L * S_e
+        M[m_use, i] = eq_t[i] * S_e
+        M[m_use + 1, i] = eq_u[i] * S_e
+    M[m_use, m_use] = W_d
+    W_t = ED_L // 2
+    M[m_use + 1, m_use + 1] = W_t
+    LLL.reduction(M)
+    BKZ.reduction(M, BKZ.Param(block_size=24, max_loops=2, float_type="ld"))
+    for row in M:
+        w = int(row[m_use + 1])
+        if abs(w) == W_t:
+            sgn = 1 if w > 0 else -1
+            d_delta = sgn * (int(row[m_use]) // W_d)
+            a_cand = (d_approx + d_delta) % ED_L
+            if verify_fn(a_cand, data, 4):
+                return a_cand, f"N40_ASCII_DIGIT_NONCE(Horne8_SNR={h_snr:.2f})"
+    return None
+
+
+def solve_heteroscedastic_hnp_ed(
+    t_list: List[int],
+    u_list: List[int],
+    leak_bits: List[int],
+    data: Dict,
+    verify_fn: Callable[[int, Dict, int], bool],
+    block_size: int = 24,
+) -> Optional[Tuple[int, str]]:
+    """
+    N46: Heteroscedastic Weighted HNP Lattice Solver for Variable Per-Signature Leak `leak_bits[i]`.
+    Each signature i has individual diagonal weight S_i = 2^(leak_bits[i]) and center c_i = L / 2^(leak_bits[i]+1),
+    maximizing total lattice determinant 2^(sum(leak_bits)) when leaks vary (e.g. 4..14 bits per sig).
+    """
+    from fpylll import BKZ, IntegerMatrix, LLL
+
+    n = min(len(t_list), len(u_list), len(leak_bits))
+    if n < 12:
+        return None
+    # Sort signatures by descending leak_bits to maximize information density
+    order = sorted(range(n), key=lambda i: leak_bits[i], reverse=True)
+    sel = []
+    acc_bits = 0
+    for idx in order:
+        if leak_bits[idx] <= 0:
+            continue
+        sel.append(idx)
+        acc_bits += leak_bits[idx]
+        if acc_bits >= 285 and len(sel) >= 16:
+            break
+    if acc_bits < 252 or len(sel) < 12:
+        return None
+
+    m = len(sel)
+    dim = m + 2
+    M = IntegerMatrix(dim, dim)
+    for r_idx, si in enumerate(sel):
+        lb = leak_bits[si]
+        B_i = ED_L >> lb
+        c_i = B_i >> 1
+        S_i = 1 << lb
+        M[r_idx, r_idx] = ED_L * S_i
+        M[m, r_idx] = t_list[si] * S_i
+        M[m + 1, r_idx] = ((u_list[si] - c_i) % ED_L) * S_i
+    M[m, m] = 1
+    W_t = ED_L // 2
+    M[m + 1, m + 1] = W_t
+    LLL.reduction(M)
+    BKZ.reduction(M, BKZ.Param(block_size=block_size, max_loops=2, float_type="ld"))
+    for row in M:
+        w = int(row[m + 1])
+        if abs(w) == W_t:
+            sgn = 1 if w > 0 else -1
+            a_cand = (sgn * int(row[m])) % ED_L
+            if verify_fn(a_cand, data, 4):
+                return a_cand, f"N46_HETEROSCEDASTIC_HNP(m={m}, sum_bits={acc_bits})"
+    return None

@@ -96,7 +96,7 @@ def run_all_tests():
         print(f"  [PASS {passed:02d}] {name:<34s} | {dt*1000:7.1f} ms | {detail}")
 
     print("================================================================================")
-    print(" Ed25519 Advanced Hypotheses — 31-Case Zero-Knowledge Verification Suite")
+    print(" Ed25519 Advanced Hypotheses — 35-Case Zero-Knowledge Verification Suite")
     print("================================================================================")
 
     # 1. CLEAN CONTROL (0 false positives across ALL detectors!)
@@ -112,6 +112,8 @@ def run_all_tests():
     assert adv.check_output_s_bit_fault_ed(d_clean) == []
     assert adv.check_small_nonce_bsgs_ed(d_clean, ea.verify_ed25519_key) is None
     assert adv.check_algebraic_prng_ed(d_clean, ea.verify_ed25519_key) is None
+    assert adv.check_periodic_ring_pool_ed(d_clean, ea.verify_ed25519_key) is None
+    assert adv.check_duplicate_s_ed(d_clean, ea.verify_ed25519_key) == (None, [])
     assert not adv.check_bit_entropy_and_autocorr_ed(d_clean)["anomaly"]
     _ok("01_CLEAN_CONTROL", "0 false positives across all solvers", time.perf_counter() - t0)
 
@@ -451,6 +453,62 @@ def run_all_tests():
         f"win=[{bw0}:{bw1}] SNR={burst['best_snr']:.1f} Haar={burst['max_haar_contrast']:.1f} -> KEY RECOVERED!",
         time.perf_counter() - t0,
     )
+
+    # 32. N8: Periodic Ring-Buffer Counter (P=7 independent streams!)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    P_ring = 7
+    r0_ring = [secrets.randbelow(ED_L - 1) + 1 for _ in range(P_ring)]
+    d_ring = [secrets.randbelow(ED_L - 1) + 1 for _ in range(P_ring)]
+    rs = [(r0_ring[i % P_ring] + (i // P_ring) * d_ring[i % P_ring]) % ED_L for i in range(25)]
+    res = adv.check_periodic_ring_pool_ed(_make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert res is not None and res[0] == a_mod, f"N8 failed: {res}"
+    _ok("32_N8_PERIODIC_RING_P7", res[1], time.perf_counter() - t0)
+
+    # 33. N28: Duplicate S_i == S_j with single-bit fault r_i - r_j = 2^88 across distant rows
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(20)]
+    d_ds = _make_dataset(a_mod, rs)
+    # Construct row 18 so that S_18 == S_2 while r_2 - r_18 == 2^88 => h_18 = (h_2 + 2^88 * a^-1) mod L
+    r18 = (rs[2] - (1 << 88)) % ED_L
+    h18 = (d_ds["h_list"][2] + (1 << 88) * pow(a_mod, -1, ED_L)) % ED_L
+    s18 = (r18 + h18 * a_mod) % ED_L
+    assert s18 == d_ds["S_list"][2]
+    d_ds["R_hex_list"][18] = ed.encode_point(ed.point_mul(r18, ed.ED_B)).hex()
+    d_ds["S_list"][18] = s18
+    d_ds["h_list"][18] = h18
+    d_ds["t_list"][18] = (-h18) % ED_L
+    d_ds["u_list"][18] = s18
+    hit_ds, w_ds = adv.check_duplicate_s_ed(d_ds, ea.verify_ed25519_key)
+    assert hit_ds is not None and hit_ds[0] == a_mod and len(w_ds) == 1, f"N28 failed: {hit_ds}, {w_ds}"
+    _ok("33_N28_DUPLICATE_S_BIT_FAULT", hit_ds[1], time.perf_counter() - t0)
+
+    # 34. N40: ASCII-Digit Encoded Nonce (`int.from_bytes(32_ascii_digits, 'little') % L`)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    rs_asc = [
+        int.from_bytes("".join(str(secrets.randbelow(10)) for _ in range(32)).encode("ascii"), "little") % ED_L
+        for _ in range(130)
+    ]
+    d_asc = _make_dataset(a_mod, rs_asc)
+    res_asc = adv.solve_ascii_digit_nonce_ed(
+        d_asc["t_list"], d_asc["u_list"], d_asc, ea._run_gpu_xray_batch_ed, ea.verify_ed25519_key
+    )
+    assert res_asc is not None and res_asc[0] == a_mod, f"N40 failed: {res_asc}"
+    _ok("34_N40_ASCII_DIGIT_NONCE", res_asc[1], time.perf_counter() - t0)
+
+    # 35. N46: Heteroscedastic Weighted HNP (variable per-signature leak 4..14 bits)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    leaks = [14] * 6 + [12] * 6 + [8] * 10 + [6] * 10 + [4] * 10
+    rs_het = [secrets.randbelow((ED_L >> lb) - 1) + 1 for lb in leaks]
+    d_het = _make_dataset(a_mod, rs_het)
+    res_het = adv.solve_heteroscedastic_hnp_ed(
+        d_het["t_list"], d_het["u_list"], leaks, d_het, ea.verify_ed25519_key
+    )
+    assert res_het is not None and res_het[0] == a_mod, f"N46 failed: {res_het}"
+    _ok("35_N46_HETEROSCEDASTIC_HNP", res_het[1], time.perf_counter() - t0)
 
     print("================================================================================")
     print(f" ALL {passed}/{total} ZERO-KNOWLEDGE ADVANCED ED25519 TESTS PASSED in {time.perf_counter()-t_start:.2f}s!")
