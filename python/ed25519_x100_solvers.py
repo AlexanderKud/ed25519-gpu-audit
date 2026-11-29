@@ -120,6 +120,49 @@ def check_x100_algebraic_prngs_ed(
             if verify_fn(a_cand, data, 4):
                 return a_cand, f"X19_MIDPOINT_RECURRENCE(row {i})"
 
+    # Y51 & Y52: Higher-order polynomial counter drift deg d=3,4,5 (Delta^(d+1) r_i == 0, O(1)!)
+    for deg, coeffs_bin in (
+        (3, (1, -4, 6, -4, 1)),
+        (4, (1, -5, 10, -10, 5, -1)),
+        (5, (1, -6, 15, -20, 15, -6, 1)),
+    ):
+        need = deg + 2
+        for i in range(min(n - need + 1, 10)):
+            num = sum(c * S[i + j] for j, c in enumerate(coeffs_bin)) % ED_L
+            den = sum(c * H[i + j] for j, c in enumerate(coeffs_bin)) % ED_L
+            if den != 0:
+                a_cand = (num * pow(den, -1, ED_L)) % ED_L
+                if verify_fn(a_cand, data, 4):
+                    tag = "Y51_CUBIC_COUNTER_DRIFT" if deg == 3 else f"Y52_POLY_DEG{deg}_COUNTER_DRIFT"
+                    return a_cand, f"{tag}(row {i})"
+
+    # X15: Shift-Lehmer PRNG r_{i+1} = 2^k * r_i + beta (mod L) for k in 1..64 (3 sigs, O(1))
+    for i in range(min(n - 2, 2)):
+        ds10, ds21 = (S[i + 1] - S[i]) % ED_L, (S[i + 2] - S[i + 1]) % ED_L
+        dh10, dh21 = (H[i + 1] - H[i]) % ED_L, (H[i + 2] - H[i + 1]) % ED_L
+        for k_sh in range(1, 65):
+            p2 = 1 << k_sh
+            den = (dh21 - p2 * dh10) % ED_L
+            if den != 0:
+                a_cand = ((ds21 - p2 * ds10) * pow(den, -1, ED_L)) % ED_L
+                if verify_fn(a_cand, data, 4):
+                    return a_cand, f"X15_SHIFT_LEHMER_PRNG(k={k_sh}, row {i})"
+
+    # X13: Shifted square PRNG r_{i+1} = (r_i + c)^2 (3 sigs -> deg <= 4 poly + Cantor-Zassenhaus)
+    for i in range(min(n - 2, 6)):
+        r0, r1, r2 = _r_poly(i), _r_poly(i + 1), _r_poly(i + 2)
+        dr = adv._poly_sub(r1, r0)
+        lhs = adv._poly_mul([4], adv._poly_mul(adv._poly_mul(dr, dr), r1))
+        # inner = r2 - r1^2 - r1 + 2*r0*r1 - r0^2
+        inner = adv._poly_sub(r2, adv._poly_mul(r1, r1))
+        inner = adv._poly_sub(inner, r1)
+        inner = adv._poly_add(inner, adv._poly_mul([2], adv._poly_mul(r0, r1)))
+        inner = adv._poly_sub(inner, adv._poly_mul(r0, r0))
+        rhs = adv._poly_mul(inner, inner)
+        res = _test_roots(adv._poly_sub(lhs, rhs), f"X13_SHIFTED_SQUARE_PRNG(row {i})")
+        if res is not None:
+            return res
+
     # X20: r_i = alpha*S_{i-1} + beta (mod L) => (r2-r1)*(S1-S0) == (r3-r2)*(S2-S1) (linear in a!)
     for i in range(min(n - 3, 12)):
         ds0 = (S[i + 1] - S[i]) % ED_L
@@ -212,6 +255,33 @@ def check_x100_direct_and_point_solvers_ed(
     # X97: Zero scalar S_i == 0
     if any(sv == 0 for sv in S):
         warns.append("X97_ZERO_SCALAR_S_DETECTED")
+
+    # X40: Duplicate challenge h_i == h_j across distinct R_i != R_j
+    seen_h: Dict[int, int] = {}
+    for j, hv in enumerate(H):
+        if hv in seen_h:
+            i0 = seen_h[hv]
+            if R_hex[i0] != R_hex[j]:
+                warns.append(f"X40_DUPLICATE_CHALLENGE_H(rows {i0},{j})")
+                break
+        else:
+            seen_h[hv] = j
+
+    # Y44: Order-2 torsion shift R_j = R_i + T_2 (y_j == p - y_i => r_j == r_i mod L despite R_j != R_i!)
+    mask255 = (1 << 255) - 1
+    y_to_idx: Dict[int, int] = {}
+    for j, r_iv in enumerate(data["R_int_list"]):
+        yj = r_iv & mask255
+        comp_y = (ed.ED_P - yj) % ed.ED_P
+        if comp_y in y_to_idx:
+            i0 = y_to_idx[comp_y]
+            dh = (H[i0] - H[j]) % ED_L
+            if dh != 0:
+                a_c = ((S[i0] - S[j]) * pow(dh, -1, ED_L)) % ED_L
+                if verify_fn(a_c, data, 4):
+                    return (a_c, f"Y44_TORSION2_SHIFTED_NONCE_REUSE(rows {i0},{j})"), warns
+        if yj not in y_to_idx:
+            y_to_idx[yj] = j
 
     # X93: Zero key a == 0 mod L -> [S_0]B == R_0 and [S_1]B == R_1
     if ed.encode_point(ed.point_mul(S[0], ed.ED_B)).hex() == R_hex[0]:
@@ -380,10 +450,13 @@ def check_x100_direct_and_point_solvers_ed(
                         if verify_fn(a_c, data, 4):
                             return (a_c, f"X26_X27_DECIMAL_TIME_OFFSET({lbl}, rows {i0},{i1})"), warns
 
-        # X22: Difference triad R_k = R_i - R_j (first 32 points)
+        # X22: Difference triad R_k = R_i - R_j & X25: Symmetric triad R_i + R_k = [2]R_j (first 32 points)
+        dbl_hex_map = {enc.hex(): valid_i[idx_v] for idx_v, enc in enumerate(adv.batch_encode_points(dbl_pts))}
         lim_t = min(len(valid_i), 32)
         diff_pts = []
         diff_ij = []
+        sum_pts_s = []
+        sum_ij_s = []
         for a_idx in range(lim_t):
             i = valid_i[a_idx]
             for b_idx in range(lim_t):
@@ -392,6 +465,9 @@ def check_x100_direct_and_point_solvers_ed(
                 j = valid_i[b_idx]
                 diff_pts.append(ed.point_add(pts[i], ed.point_neg(pts[j])))
                 diff_ij.append((i, j))
+                if b_idx > a_idx:
+                    sum_pts_s.append(ed.point_add(pts[i], pts[j]))
+                    sum_ij_s.append((i, j))
         if diff_pts:
             for (i, j), enc in zip(diff_ij, adv.batch_encode_points(diff_pts)):
                 k = hex_to_idx.get(enc.hex())
@@ -401,6 +477,38 @@ def check_x100_direct_and_point_solvers_ed(
                         a_c = ((S[k] - S[i] + S[j]) * pow(dh, -1, ED_L)) % ED_L
                         if verify_fn(a_c, data, 4):
                             return (a_c, f"X22_DIFFERENCE_TRIAD(R_{k}=R_{i}-R_{j})"), warns
+        if sum_pts_s:
+            for (i, k), enc in zip(sum_ij_s, adv.batch_encode_points(sum_pts_s)):
+                j_mid = dbl_hex_map.get(enc.hex())
+                if j_mid is not None and j_mid != i and j_mid != k:
+                    dh = (H[i] + H[k] - 2 * H[j_mid]) % ED_L
+                    if dh != 0:
+                        a_c = ((S[i] + S[k] - 2 * S[j_mid]) * pow(dh, -1, ED_L)) % ED_L
+                        if verify_fn(a_c, data, 4):
+                            return (a_c, f"X25_SYMMETRIC_TRIAD(R_{i}+R_{k}=[2]R_{j_mid})"), warns
+
+        # X24: Linear combo [2]R_i + R_j = R_k (first 22 points)
+        lim_24 = min(len(valid_i), 22)
+        c24_pts = []
+        c24_ij = []
+        for a_idx in range(lim_24):
+            i = valid_i[a_idx]
+            p2i = dbl_pts[a_idx]
+            for b_idx in range(lim_24):
+                if a_idx == b_idx:
+                    continue
+                j = valid_i[b_idx]
+                c24_pts.append(ed.point_add(p2i, pts[j]))
+                c24_ij.append((i, j))
+        if c24_pts:
+            for (i, j), enc in zip(c24_ij, adv.batch_encode_points(c24_pts)):
+                k = hex_to_idx.get(enc.hex())
+                if k is not None and k != i and k != j:
+                    dh = (H[k] - 2 * H[i] - H[j]) % ED_L
+                    if dh != 0:
+                        a_c = ((S[k] - 2 * S[i] - S[j]) * pow(dh, -1, ED_L)) % ED_L
+                        if verify_fn(a_c, data, 4):
+                            return (a_c, f"X24_LINEAR_COMBO(R_{k}=[2]R_{i}+R_{j})"), warns
 
     # X94 & X95: Weak small key a < 2^20 or clamped a = 2^254 + 8*k (k < 2^20) via BSGS on A!
     if pub_hex:
@@ -530,6 +638,125 @@ def check_x100_info_theory_audit_ed(data: Dict) -> Dict:
     if ratio < 0.92:
         out["flags"].append(f"X71_COMPRESSIBLE_S(ratio={ratio:.3f})")
 
+    # X73: Wald-Wolfowitz Runs Test on sign of S_i - L/2 (Z >= 4.2 flags strong trend/clustering)
+    half_l = ED_L >> 1
+    signs = [1 if sv >= half_l else 0 for sv in S[:2000]]
+    n1 = sum(signs)
+    n0 = len(signs) - n1
+    if n0 > 10 and n1 > 10:
+        runs = 1 + sum(1 for i in range(len(signs) - 1) if signs[i] != signs[i + 1])
+        exp_r = 1.0 + (2.0 * n0 * n1) / float(n0 + n1)
+        var_r = (2.0 * n0 * n1 * (2.0 * n0 * n1 - n0 - n1)) / (float(n0 + n1) ** 2 * float(n0 + n1 - 1))
+        if var_r > 0:
+            z_runs = abs(runs - exp_r) / math.sqrt(var_r)
+            out["runs_z"] = z_runs
+            if z_runs >= 4.2:
+                out["flags"].append(f"X73_WALD_WOLFOWITZ_RUNS(Z={z_runs:.2f})")
+
+    # Y61: Hurst Exponent H (R/S analysis on S_i / L; clean ~0.50; >0.82 or <0.18 flags persistence)
+    if n >= 64:
+        xs = [float(sv) * inv_l for sv in S[:1024]]
+        m_h = len(xs)
+        mu = sum(xs) / float(m_h)
+        cum = 0.0
+        mn_c, mx_c = 0.0, 0.0
+        var_h = 0.0
+        for x in xs:
+            dx = x - mu
+            var_h += dx * dx
+            cum += dx
+            if cum < mn_c:
+                mn_c = cum
+            if cum > mx_c:
+                mx_c = cum
+        std_h = math.sqrt(var_h / float(m_h))
+        if std_h > 0 and (mx_c - mn_c) > 0:
+            rs_val = (mx_c - mn_c) / std_h
+            hurst = math.log(rs_val) / math.log(float(m_h))
+            out["hurst"] = hurst
+            if hurst >= 0.78 or hurst <= 0.22:
+                out["flags"].append(f"Y61_HURST_EXPONENT(H={hurst:.3f})")
+
+    # Y82: Per-bit Binomial Z-test (SRAM Cold-Boot / Rowhammer asymmetric bit decay across 252 bits of S)
+    if n >= 60:
+        m_b = min(n, 2000)
+        bit_cnts = [0] * 252
+        for sv in S[:m_b]:
+            v = sv
+            b_idx = 0
+            while v:
+                lsb = v & -v
+                pos = lsb.bit_length() - 1
+                if pos < 252:
+                    bit_cnts[pos] += 1
+                v ^= lsb
+        half_m = 0.5 * m_b
+        std_b = math.sqrt(0.25 * m_b)
+        max_bz = 0.0
+        max_bp = -1
+        for pos, cnt in enumerate(bit_cnts):
+            bz = abs(cnt - half_m) / std_b
+            if bz > max_bz:
+                max_bz = bz
+                max_bp = pos
+        out["max_bit_z"] = max_bz
+        if max_bz >= 4.8:  # Bonferroni-safe across 252 bits (p < 4e-4)
+            out["flags"].append(f"Y82_BIT_DECAY_BIAS(bit={max_bp}, Z={max_bz:.2f})")
+
     if out["flags"]:
         out["anomaly"] = True
     return out
+
+
+def find_related_pubkeys_ed(datasets: Dict[str, Dict]) -> List[Tuple[str, str, str]]:
+    """
+    X45/X46/X47: Detect algebraic relationships between public keys across a multi-wallet folder:
+      - X46: A_2 == -A_1        (a_2 == -a_1 mod L)
+      - X47: A_2 == [2]A_1      (a_2 == 2*a_1 mod L)
+      - X45: A_2 == A_1 +/- B   (a_2 == a_1 +/- 1 mod L)
+    """
+    pub_to_w: Dict[str, str] = {}
+    pts_w: List[Tuple[str, Tuple[int, int, int, int]]] = []
+    for wid, d in datasets.items():
+        ph = (d.get("pubkey_hex") or "").lower()
+        if len(ph) == 64:
+            pub_to_w[ph] = wid
+            pt = ed.decode_point(bytes.fromhex(ph))
+            if pt is not None:
+                pts_w.append((wid, pt))
+    if len(pts_w) < 2:
+        return []
+
+    rels: List[Tuple[str, str, str]] = []
+    seen_pairs = set()
+
+    def _add(w1: str, w2: str, kind: str):
+        if w1 == w2:
+            return
+        k = (min(w1, w2), max(w1, w2), kind)
+        if k not in seen_pairs:
+            seen_pairs.add(k)
+            rels.append((w1, w2, kind))
+
+    neg_pts = [ed.point_neg(p) for _, p in pts_w]
+    dbl_pts = [ed.point_add(p, p) for _, p in pts_w]
+    p1_pts = [ed.point_add(p, ed.ED_B) for _, p in pts_w]
+    m1_pts = [ed.point_add(p, ed.point_neg(ed.ED_B)) for _, p in pts_w]
+
+    for (w1, _), enc in zip(pts_w, adv.batch_encode_points(neg_pts)):
+        w2 = pub_to_w.get(enc.hex())
+        if w2:
+            _add(w1, w2, "X46_NEGATED_PUBKEY(a2=-a1)")
+    for (w1, _), enc in zip(pts_w, adv.batch_encode_points(dbl_pts)):
+        w2 = pub_to_w.get(enc.hex())
+        if w2:
+            _add(w1, w2, "X47_DOUBLED_PUBKEY(a2=2*a1)")
+    for (w1, _), enc in zip(pts_w, adv.batch_encode_points(p1_pts)):
+        w2 = pub_to_w.get(enc.hex())
+        if w2:
+            _add(w1, w2, "X45_SHIFTED_PUBKEY(a2=a1+1)")
+    for (w1, _), enc in zip(pts_w, adv.batch_encode_points(m1_pts)):
+        w2 = pub_to_w.get(enc.hex())
+        if w2:
+            _add(w1, w2, "X45_SHIFTED_PUBKEY(a2=a1-1)")
+    return rels

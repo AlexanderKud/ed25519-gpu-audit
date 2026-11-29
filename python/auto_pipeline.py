@@ -26,6 +26,7 @@ if SCRIPT_DIR not in sys.path:
 import ed25519_math as ed
 import ed25519_auto_audit as ea
 import ed25519_advanced_hypotheses as adv
+import ed25519_x100_solvers as x100
 import toroidal_topo_chaos as ttc
 
 ED_L = ed.ED_L
@@ -154,7 +155,9 @@ def main():
                 state["knowledge"]["full_bits"] = True
         save_state(args.state, state)
 
-    # Echelon 0: Cross-file nonce reuse
+    # Echelon 0: Cross-file nonce relation graph (H32/N29/N30/N36) & related pubkeys (X45-X47)
+    for w1, w2, kind in x100.find_related_pubkeys_ed(file_cache):
+        print(f"  [E0 RELATED PUBKEYS] {os.path.basename(w1)} <-> {os.path.basename(w2)} | {kind}")
     for fp, a_k, m_s in cross_file_2pair_scan_ed(file_cache):
         record_hit(fp, a_k, m_s)
 

@@ -33,7 +33,7 @@ def run_x100_tests():
         print(f"  [PASS {passed:02d}] {name:<34s} | {dt*1000:7.1f} ms | {detail}")
 
     print("================================================================================")
-    print(" Ed25519 X1-X100 Solvers — 20-Case Zero-Knowledge Verification Suite")
+    print(" Ed25519 X1-X100 & Y1-Y100 Solvers — 30-Case Zero-Knowledge Verification Suite")
     print("================================================================================")
 
     # 1. Clean control (0 false positives across all X100 solvers & info-theory checks)
@@ -241,8 +241,121 @@ def run_x100_tests():
     assert inf["anomaly"] and len(inf["flags"]) >= 3, f"X70-X80 failed: {inf}"
     _ok("20_X70_X80_INFO_THEORY_AUDIT", " | ".join(inf["flags"]), time.perf_counter() - t0)
 
+    # 21. X13: Shifted square PRNG r_{i+1} = (r_i + c)^2 mod L
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    c_sh = secrets.randbelow(ED_L - 2) + 2
+    rs = [secrets.randbelow(ED_L - 2) + 2]
+    for _ in range(7):
+        rs.append(pow((rs[-1] + c_sh) % ED_L, 2, ED_L))
+    res = x100.check_x100_algebraic_prngs_ed(t_adv._make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert res is not None and res[0] == a_mod, f"X13 failed: {res}"
+    _ok("21_X13_SHIFTED_SQUARE_PRNG", res[1], time.perf_counter() - t0)
+
+    # 22. X15: Shift-Lehmer PRNG r_{i+1} = 2^23 * r_i + beta mod L
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    be = secrets.randbelow(ED_L - 1) + 1
+    rs = [secrets.randbelow(ED_L - 1) + 1]
+    for _ in range(7):
+        rs.append(((rs[-1] << 23) + be) % ED_L)
+    res = x100.check_x100_algebraic_prngs_ed(t_adv._make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert res is not None and res[0] == a_mod, f"X15 failed: {res}"
+    _ok("22_X15_SHIFT_LEHMER_PRNG", res[1], time.perf_counter() - t0)
+
+    # 23. Y51: Cubic counter drift r_i = c0 + c1*i + c2*i^2 + c3*i^3 mod L
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    c0, c1, c2, c3 = [secrets.randbelow(ED_L - 1) + 1 for _ in range(4)]
+    rs = [(c0 + c1 * i + c2 * i * i + c3 * i * i * i) % ED_L for i in range(10)]
+    res = x100.check_x100_algebraic_prngs_ed(t_adv._make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert res is not None and res[0] == a_mod, f"Y51 failed: {res}"
+    _ok("23_Y51_CUBIC_COUNTER_DRIFT", res[1], time.perf_counter() - t0)
+
+    # 24. Y52: Degree-5 polynomial counter drift Delta^6 r_i == 0
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    cs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(6)]
+    rs = [sum(cs[p] * (i ** p) for p in range(6)) % ED_L for i in range(12)]
+    res = x100.check_x100_algebraic_prngs_ed(t_adv._make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert res is not None and res[0] == a_mod, f"Y52 failed: {res}"
+    _ok("24_Y52_POLY_DEG5_COUNTER", res[1], time.perf_counter() - t0)
+
+    # 25. X25: Symmetric triad R_i + R_k = [2]R_j
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(25)]
+    rs[15] = (2 * rs[7] - rs[2]) % ED_L
+    hit, _ = x100.check_x100_direct_and_point_solvers_ed(t_adv._make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert hit is not None and hit[0] == a_mod, f"X25 failed: {hit}"
+    _ok("25_X25_SYMMETRIC_TRIAD", hit[1], time.perf_counter() - t0)
+
+    # 26. X24: Linear combo R_k = [2]R_i + R_j
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(25)]
+    rs[18] = (2 * rs[4] + rs[9]) % ED_L
+    hit, _ = x100.check_x100_direct_and_point_solvers_ed(t_adv._make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert hit is not None and hit[0] == a_mod, f"X24 failed: {hit}"
+    _ok("26_X24_LINEAR_COMBO_2RI_RJ", hit[1], time.perf_counter() - t0)
+
+    # 27. Y44: Order-2 Torsion Shift R_j = R_i + T_2 (y_j = p - y_i, R_j != R_i -> defeats normal reuse!)
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(12)]
+    rs[8] = rs[2]
+    d_y44 = t_adv._make_dataset(a_mod, rs)
+    # Shift R_8 by T_2 = (0, -1): y' = p - y, sign bit flipped -> R_8 != R_2!
+    r8_int = d_y44["R_int_list"][8]
+    y8 = r8_int & ((1 << 255) - 1)
+    sgn8 = (r8_int >> 255) ^ 1
+    y8_t2 = (ed.ED_P - y8) % ed.ED_P
+    r8_t2_int = y8_t2 | (sgn8 << 255)
+    d_y44["R_int_list"][8] = r8_t2_int
+    d_y44["R_hex_list"][8] = r8_t2_int.to_bytes(32, "little").hex()
+    d_y44["duplicates"] = []  # Normal reuse sees 0 duplicates!
+    hit, _ = x100.check_x100_direct_and_point_solvers_ed(d_y44, ea.verify_ed25519_key)
+    assert hit is not None and hit[0] == a_mod, f"Y44 failed: {hit}"
+    _ok("27_Y44_TORSION2_SHIFTED_REUSE", hit[1], time.perf_counter() - t0)
+
+    # 28. X45/X46/X47: Related pubkeys across multi-wallet folder (A2=-A1, A3=[2]A1, A4=A1+B)
+    t0 = time.perf_counter()
+    _, a1 = t_adv._rand_clamped()
+    a2, a3, a4 = (-a1) % ED_L, (2 * a1) % ED_L, (a1 + 1) % ED_L
+    rs_s = [secrets.randbelow(ED_L - 1) + 1 for _ in range(6)]
+    rels = x100.find_related_pubkeys_ed({
+        "w1": t_adv._make_dataset(a1, rs_s, include_pubkey=True),
+        "w2": t_adv._make_dataset(a2, rs_s, include_pubkey=True),
+        "w3": t_adv._make_dataset(a3, rs_s, include_pubkey=True),
+        "w4": t_adv._make_dataset(a4, rs_s, include_pubkey=True),
+    })
+    assert len(rels) >= 3, f"X45-X47 failed: {rels}"
+    _ok("28_X45_X47_RELATED_PUBKEYS", f"{len(rels)} algebraic key relations found", time.perf_counter() - t0)
+
+    # 29. Y82: SRAM Cold-Boot / Rowhammer asymmetric bit decay (bit 77 biased 85% -> 1)
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(120)]
+    d_dec = t_adv._make_dataset(a_mod, rs)
+    for idx_b in range(102):  # 85% of rows have bit 77 forced to 1 (not 100% stuck!)
+        d_dec["S_list"][idx_b] |= (1 << 77)
+    inf_dec = x100.check_x100_info_theory_audit_ed(d_dec)
+    assert inf_dec["anomaly"] and any("Y82_BIT_DECAY_BIAS" in fl for fl in inf_dec["flags"]), f"Y82 failed: {inf_dec}"
+    _ok("29_Y82_SRAM_BIT_DECAY_BIAS", [f for f in inf_dec["flags"] if "Y82" in f][0], time.perf_counter() - t0)
+
+    # 30. X73 + Y61: Wald-Wolfowitz Runs + Hurst Exponent on persistent trending S
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(100)]
+    d_tr = t_adv._make_dataset(a_mod, rs)
+    # First 50 in lower half, next 50 in upper half (1 run -> huge Runs Z & Hurst H > 0.85!)
+    d_tr["S_list"] = [secrets.randbelow(ED_L >> 1) for _ in range(50)] + [(ED_L >> 1) + secrets.randbelow(ED_L >> 1) for _ in range(50)]
+    inf_tr = x100.check_x100_info_theory_audit_ed(d_tr)
+    assert any("X73_" in f for f in inf_tr["flags"]) and any("Y61_" in f for f in inf_tr["flags"]), f"X73/Y61 failed: {inf_tr}"
+    _ok("30_X73_RUNS_Y61_HURST", " | ".join(f for f in inf_tr["flags"] if f.startswith(("X73", "Y61"))), time.perf_counter() - t0)
+
     print("================================================================================")
-    print(f" ALL {passed}/{total} ZERO-KNOWLEDGE X1-X100 TESTS PASSED in {time.perf_counter()-t_start:.2f}s!")
+    print(f" ALL {passed}/{total} ZERO-KNOWLEDGE X1-X100 & Y1-Y100 TESTS PASSED in {time.perf_counter()-t_start:.2f}s!")
     print("================================================================================")
 
 
