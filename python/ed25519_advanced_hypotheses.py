@@ -622,6 +622,20 @@ def check_algebraic_prng_ed(
         if res is not None:
             return res
 
+    # N10: Mobius fractional-linear PRNG r_{k+1} = (alpha*r_k + beta) / (gamma*r_k + delta) (5 sigs -> 4x4 det, deg <= 4)
+    # gamma*r_k*r_{k+1} + delta*r_{k+1} - alpha*r_k - beta == 0
+    for i in range(min(n - 4, 6)):
+        rs = [_r_poly(i + k) for k in range(5)]
+        mat = [
+            [_poly_mul(rs[0], rs[1]), rs[1], rs[0], [1]],
+            [_poly_mul(rs[1], rs[2]), rs[2], rs[1], [1]],
+            [_poly_mul(rs[2], rs[3]), rs[3], rs[2], [1]],
+            [_poly_mul(rs[3], rs[4]), rs[4], rs[3], [1]],
+        ]
+        res = _test_roots(_poly_det(mat), f"N10_MOBIUS_PRNG(row {i})")
+        if res is not None:
+            return res
+
     return None
 
 
@@ -847,32 +861,76 @@ def check_cross_key_reuse_graph(
     datasets: Dict[str, Dict], verify_fn: Callable[[int, Dict, int], bool]
 ) -> Dict[str, Tuple[int, str]]:
     """
-    H32 + N36: Cross-Key Nonce Reuse Graph Solver across K different Ed25519 wallets/files.
-      - Finds all R collisions (R_A == R_B) across distinct keys.
-      - Each collision gives linear equation: h_A * a_A - h_B * a_B == S_A - S_B (mod L).
-      - Any connected component with >= |V| independent equations (e.g. 2 keys with 2 shared R,
-        or a 3-key cycle a1-a2-a3-a1!) is solved simultaneously in O(|V|^3) via Gauss mod L!
+    H32 + N29 + N30 + N36: Generalized Cross-Key Nonce Relation Graph Solver across K wallets.
+      - Finds all cross-wallet relations:
+          * H32/N36: R_A == R_B     =>  h_A*a_A - h_B*a_B == S_A - S_B   (mod L)
+          * N29    : R_B == -R_A    =>  h_A*a_A + h_B*a_B == S_A + S_B   (mod L)
+          * N30    : R_B == [2]R_A  =>  2*h_A*a_A - h_B*a_B == 2*S_A - S_B (mod L)
+      - Any connected component with >= |V| independent equations is solved simultaneously
+        in O(|V|^3) via exact Gaussian elimination mod L!
     """
     # Index R_hex -> list of (wallet_id, row_idx)
     r_index: Dict[str, List[Tuple[str, int]]] = {}
     for wid, data in datasets.items():
         for idx, rhx in enumerate(data["R_hex_list"]):
-            r_index.setdefault(rhx, []).append((wid, idx))
+            r_index.setdefault(rhx.zfill(64), []).append((wid, idx))
 
-    # Build cross-wallet collision edges
-    edges: List[Tuple[str, int, str, int]] = []
+    # Each edge: (w0, c0_h, w1, c1_h, rhs, kind) representing c0_h*a_w0 + c1_h*a_w1 == rhs (mod L)
+    edges: List[Tuple[str, int, str, int, int, str]] = []
     adj: Dict[str, List[int]] = {}
+    seen_edge_keys = set()
+
+    def _add_edge(w0: str, i0: int, w1: str, i1: int, mul0: int, mul1: int, kind: str):
+        if w0 == w1:
+            return
+        ek = (min(w0, w1), max(w0, w1), i0 if w0 < w1 else i1, i1 if w0 < w1 else i0, kind)
+        if ek in seen_edge_keys:
+            return
+        seen_edge_keys.add(ek)
+        d0, d1 = datasets[w0], datasets[w1]
+        c0 = (mul0 * d0["h_list"][i0]) % ED_L
+        c1 = (mul1 * d1["h_list"][i1]) % ED_L
+        rhs = (mul0 * d0["S_list"][i0] + mul1 * d1["S_list"][i1]) % ED_L
+        eid = len(edges)
+        edges.append((w0, c0, w1, c1, rhs, kind))
+        adj.setdefault(w0, []).append(eid)
+        adj.setdefault(w1, []).append(eid)
+
+    # 1. H32/N36: Exact R_A == R_B
     for rhx, occs in r_index.items():
-        if len(occs) < 2:
-            continue
-        # Pair first occurrence with all occurrences from different wallets
-        w0, i0 = occs[0]
-        for w1, i1 in occs[1:]:
-            if w1 != w0:
-                e_id = len(edges)
-                edges.append((w0, i0, w1, i1))
-                adj.setdefault(w0, []).append(e_id)
-                adj.setdefault(w1, []).append(e_id)
+        if len(occs) >= 2:
+            w0, i0 = occs[0]
+            for w1, i1 in occs[1:]:
+                _add_edge(w0, i0, w1, i1, 1, -1, "EQ")
+
+    # 2. N29: Negated R_B == -R_A (O(1) sign-bit flip lookup!)
+    for rhx, occs in r_index.items():
+        b = bytearray.fromhex(rhx)
+        b[31] ^= 0x80
+        neg_hx = bytes(b).hex()
+        if neg_hx in r_index and rhx < neg_hx:
+            w0, i0 = occs[0]
+            for w1, i1 in r_index[neg_hx]:
+                _add_edge(w0, i0, w1, i1, 1, 1, "NEG")
+
+    # 3. N30: Doubled R_B == [2]R_A (batch inversion on first 200 unique R per wallet!)
+    dbl_meta: List[Tuple[str, int]] = []
+    dbl_pts = []
+    for wid, data in datasets.items():
+        for idx, rhx in enumerate(data["R_hex_list"][:200]):
+            try:
+                pt = ed.decode_point(bytes.fromhex(rhx.zfill(64)))
+            except Exception:
+                pt = None
+            if pt is not None:
+                dbl_meta.append((wid, idx))
+                dbl_pts.append(ed.point_add(pt, pt))
+    if dbl_pts:
+        for (w0, i0), enc2 in zip(dbl_meta, batch_encode_points(dbl_pts)):
+            hx2 = enc2.hex()
+            if hx2 in r_index:
+                for w1, i1 in r_index[hx2]:
+                    _add_edge(w0, i0, w1, i1, 2, -1, "DBL")
 
     if not edges:
         return {}
@@ -892,7 +950,7 @@ def check_cross_key_reuse_graph(
             comp_w.append(u)
             for eid in adj.get(u, []):
                 comp_e.add(eid)
-                w0, _, w1, _ = edges[eid]
+                w0, _, w1, _, _, _ = edges[eid]
                 nxt = w1 if w0 == u else w0
                 if nxt not in visited:
                     visited.add(nxt)
@@ -903,20 +961,22 @@ def check_cross_key_reuse_graph(
         w_to_col = {w: idx for idx, w in enumerate(comp_w)}
         A_mat: List[List[int]] = []
         b_vec: List[int] = []
+        kinds = set()
         for eid in sorted(comp_e):
-            w0, i0, w1, i1 = edges[eid]
+            w0, c0, w1, c1, rhs, kind = edges[eid]
+            kinds.add(kind)
             row = [0] * k
-            row[w_to_col[w0]] = datasets[w0]["h_list"][i0] % ED_L
-            row[w_to_col[w1]] = (-datasets[w1]["h_list"][i1]) % ED_L
-            rhs = (datasets[w0]["S_list"][i0] - datasets[w1]["S_list"][i1]) % ED_L
+            row[w_to_col[w0]] = c0
+            row[w_to_col[w1]] = c1
             A_mat.append(row)
             b_vec.append(rhs)
         sol = _gauss_solve_mod_l(A_mat, b_vec)
         if sol is not None:
+            k_str = "+".join(sorted(kinds))
             for w, a_cand in zip(comp_w, sol):
                 if verify_fn(a_cand, datasets[w], 4):
-                    tag = "H32_CROSS_KEY_NONCE_REUSE" if k == 2 else f"N36_CROSS_KEY_CYCLE_K{k}"
-                    recovered[w] = (a_cand, f"{tag}(comp_size={k}, eqs={len(comp_e)})")
+                    tag = "H32_CROSS_KEY_NONCE_REUSE" if (k == 2 and kinds == {"EQ"}) else f"N29_N30_N36_CROSS_KEY_GRAPH_K{k}"
+                    recovered[w] = (a_cand, f"{tag}(edges={k_str}, comp={k}, eqs={len(comp_e)})")
     return recovered
 
 
@@ -1034,3 +1094,217 @@ def solve_multi_key_omp_peeling_ed(
                     matched += 1
             results.append((pk_id, found_a, matched))
     return results
+
+
+# ==============================================================================
+# 9. N23 (Output S Bit-Fault), N24 (Arbitrary Byte-Fault Nibble MitM),
+#    and N43/N44 (Sliding-Window Haar Wavelet + CUSUM Local RNG Burst Detector)
+# ==============================================================================
+
+def check_output_s_bit_fault_ed(data: Dict, max_check: int = 32) -> List[str]:
+    """
+    N23: Detect single-bit flip in output scalar S_i (S_i' = S_i +/- 2^b).
+    Requires pubkey_hex. Checks [S_i]B - (R_i + [h_i]A) in { [+/- 2^b]B }.
+    """
+    pub_hex = data.get("pubkey_hex")
+    if not pub_hex:
+        return []
+    A_pt = ed.decode_point(bytes.fromhex(pub_hex))
+    if A_pt is None:
+        return []
+    _, pow2_tbl = _get_pow2_points_and_table()
+    hits: List[str] = []
+    lim = min(data["count"], max_check)
+    for i in range(lim):
+        R_pt = ed.decode_point(bytes.fromhex(data["R_hex_list"][i].zfill(64)))
+        if R_pt is None:
+            continue
+        lhs = ed.point_mul(data["S_list"][i], ed.ED_B)
+        rhs = ed.point_add(R_pt, ed.point_mul(data["h_list"][i], A_pt))
+        if ed.encode_point(lhs) != ed.encode_point(rhs):
+            diff = ed.point_add(lhs, ed.point_neg(rhs))
+            enc = ed.encode_point(diff)
+            if enc in pow2_tbl:
+                _, lbl = pow2_tbl[enc]
+                hits.append(f"N23_OUTPUT_S_BIT_FAULT(row={i}, delta={lbl})")
+    return hits
+
+
+_NIBBLE_MITM_CACHE: Optional[Tuple[List[Tuple[Tuple[int, int, int, int], int, int, int]], Dict[bytes, Tuple[int, int, int]]]] = None
+
+
+def _get_nibble_mitm_tables():
+    """
+    Precompute Nibble Meet-in-the-Middle tables for N24 Arbitrary 1-Byte Fault:
+      r_j - r_i = +/- (hi*16 + lo) * 2^(8*k), k in 0..30, hi in 0..15, lo in 0..15.
+    hi_list: 31 * 31 = 961 points (+/- hi * 16 * 2^(8k), plus 0)
+    lo_tbl : 31 * 31 = 961 entries (+/- lo * 2^(8k), plus 0)
+    """
+    global _NIBBLE_MITM_CACHE
+    if _NIBBLE_MITM_CACHE is not None:
+        return _NIBBLE_MITM_CACHE
+    hi_list = []
+    lo_pts = []
+    lo_meta = []
+    # Base point B_k = [2^(8*k)]B for k = 0..30
+    B_k = ed.ED_B
+    for k in range(31):
+        shift_k = 1 << (8 * k)
+        # lo in 0..15
+        cur_lo = ed.ED_ID
+        for lo in range(16):
+            if lo == 0:
+                lo_pts.append(ed.ED_ID)
+                lo_meta.append((0, k, 0))
+            else:
+                d_val = (lo * shift_k) % ED_L
+                lo_pts.append(cur_lo)
+                lo_meta.append((d_val, k, lo))
+                lo_pts.append(ed.point_neg(cur_lo))
+                lo_meta.append(((ED_L - d_val) % ED_L, k, -lo))
+            cur_lo = ed.point_add(cur_lo, B_k)
+        # hi in 1..15 (step = [16 * 2^(8*k)]B = cur_lo right after loop!)
+        step_hi = cur_lo
+        cur_hi = step_hi
+        for hi in range(1, 16):
+            d_hi = (hi * 16 * shift_k) % ED_L
+            hi_list.append((cur_hi, d_hi, k, hi))
+            hi_list.append((ed.point_neg(cur_hi), (ED_L - d_hi) % ED_L, k, -hi))
+            cur_hi = ed.point_add(cur_hi, step_hi)
+        # Advance B_k by 2^8 = 256 -> step_hi * 16 = cur_hi!
+        B_k = cur_hi
+    lo_encs = batch_encode_points(lo_pts)
+    lo_tbl: Dict[bytes, Tuple[int, int, int]] = {}
+    for enc, meta in zip(lo_encs, lo_meta):
+        if enc not in lo_tbl:
+            lo_tbl[enc] = meta
+    _NIBBLE_MITM_CACHE = (hi_list, lo_tbl)
+    return _NIBBLE_MITM_CACHE
+
+
+def check_byte_fault_nibble_mitm_ed(
+    data: Dict, verify_fn: Callable[[int, Dict, int], bool], max_adj: int = 20
+) -> Optional[Tuple[int, str]]:
+    """
+    N24: Arbitrary 1-Byte Fault (r_j = r_i +/- v * 2^(8*k) for ANY v in 1..255, k in 0..30).
+    Uses Nibble MitM (hi*16 + lo) + 1 Montgomery batch inversion per adjacent pair (~4 ms/pair)!
+    """
+    n = data["count"]
+    if n < 2:
+        return None
+    hi_list, lo_tbl = _get_nibble_mitm_tables()
+    lim = min(n, max_adj + 1)
+    pts = []
+    for i in range(lim):
+        try:
+            pts.append(ed.decode_point(bytes.fromhex(data["R_hex_list"][i].zfill(64))))
+        except Exception:
+            pts.append(None)
+
+    for i in range(lim - 1):
+        pi, pj = pts[i], pts[i + 1]
+        if pi is None or pj is None:
+            continue
+        D = ed.point_add(pj, ed.point_neg(pi))
+        # Check pure low-nibble fault first (hi == 0)
+        enc_d = ed.encode_point(D)
+        if enc_d in lo_tbl:
+            d_lo, k_lo, lo_v = lo_tbl[enc_d]
+            if d_lo != 0:
+                dh = (data["h_list"][i + 1] - data["h_list"][i]) % ED_L
+                if dh != 0:
+                    a_cand = ((data["S_list"][i + 1] - data["S_list"][i] - d_lo) * pow(dh, -1, ED_L)) % ED_L
+                    if verify_fn(a_cand, data, 4):
+                        return a_cand, f"N24_BYTE_FAULT(byte={k_lo}, delta={lo_v:+d}, rows {i},{i+1})"
+        # Check D - P_hi in lo_tbl with same byte index k_hi == k_lo (or lo == 0)
+        cands_pts = [ed.point_add(D, ed.point_neg(p_hi)) for (p_hi, _d, _k, _h) in hi_list]
+        for enc, (_p_hi, d_hi, k_hi, hi_v) in zip(batch_encode_points(cands_pts), hi_list):
+            if enc in lo_tbl:
+                d_lo, k_lo, lo_v = lo_tbl[enc]
+                if lo_v != 0 and k_lo != k_hi:
+                    continue
+                delta = (d_hi + d_lo) % ED_L
+                dh = (data["h_list"][i + 1] - data["h_list"][i]) % ED_L
+                if dh == 0:
+                    continue
+                a_cand = ((data["S_list"][i + 1] - data["S_list"][i] - delta) * pow(dh, -1, ED_L)) % ED_L
+                if verify_fn(a_cand, data, 4):
+                    byte_val = hi_v * 16 + lo_v
+                    return a_cand, f"N24_BYTE_FAULT(byte={k_hi}, delta={byte_val:+d}, rows {i},{i+1})"
+    return None
+
+
+def scan_local_burst_and_changepoint_ed(
+    t_list: List[int],
+    u_list: List[int],
+    xray_batch_fn: Callable,
+    win_size: int = 80,
+    snr_thresh: float = 5.4,
+) -> Dict:
+    """
+    N43 + N44: Sliding-Window GPU X-Ray + Haar Wavelet Contrast + CUSUM Change-Point Detector.
+    Detects localized RNG failure bursts (e.g., 70-100 bad sigs hidden inside 1,000+ clean sigs!)
+    in ONE batched `--multi` GPU call and returns the exact burst slice `[w0:w1]` + `d_approx`!
+    """
+    n = len(t_list)
+    out = {
+        "burst_found": False,
+        "best_window": (0, n),
+        "best_snr": 0.0,
+        "d_approx": 0,
+        "max_haar_contrast": 0.0,
+        "cusum_peak_idx": -1,
+        "window_snrs": [],
+    }
+    if n < win_size + 40:
+        return out
+
+    step = max(20, min(win_size // 4, (n - win_size) // 16))
+    starts = list(range(0, n - win_size + 1, step))
+    if starts[-1] != n - win_size:
+        starts.append(n - win_size)
+
+    probes = []
+    meta = {}
+    for wi, st in enumerate(starts):
+        tag = f"BURST_W{wi}"
+        wt, wu = t_list[st : st + win_size], u_list[st : st + win_size]
+        probes.append((tag, wt, wu, 16, 1, 20, 1, min(75, win_size)))
+        meta[tag] = (wi, st, st + win_size)
+
+    res_map = xray_batch_fn(probes)
+    snrs = [0.0] * len(starts)
+    best_snr = 0.0
+    best_win = (0, n)
+    best_sub = 0.0
+    for tag, (wi, st, en) in meta.items():
+        r = res_map.get(tag, {})
+        s1 = max(r.get("h_snrs", {}).get(1, 0.0), r.get("dmf_snr", 0.0))
+        snrs[wi] = s1
+        if s1 > best_snr:
+            best_snr = s1
+            best_win = (st, en)
+            best_sub = r.get("sub_bins", {}).get(1, 0.0) if r.get("h_snrs", {}).get(1, 0.0) >= r.get("dmf_snr", 0.0) else r.get("dmf_sub", 0.0)
+
+    # N43: Haar wavelet contrast |Z[w+1] - Z[w]|
+    max_haar = max((abs(snrs[i + 1] - snrs[i]) for i in range(len(snrs) - 1)), default=0.0)
+
+    # N44: CUSUM change-point accumulation above clean baseline (mu0 = 4.2)
+    cusum = 0.0
+    max_cusum = 0.0
+    cp_idx = -1
+    for i, sv in enumerate(snrs):
+        cusum = max(0.0, cusum + (sv - 4.2))
+        if cusum > max_cusum:
+            max_cusum = cusum
+            cp_idx = i
+
+    out["window_snrs"] = [(starts[i], starts[i] + win_size, snrs[i]) for i in range(len(starts))]
+    out["best_snr"] = best_snr
+    out["best_window"] = best_win
+    out["max_haar_contrast"] = max_haar
+    out["cusum_peak_idx"] = cp_idx
+    if best_snr >= snr_thresh:
+        out["burst_found"] = True
+        out["d_approx"] = int(round((best_sub / float(1 << 23)) * float(ED_L))) % ED_L
+    return out

@@ -1028,8 +1028,10 @@ def run_ed25519_audit(
     if kf_res is not None:
         return _report_hit(kf_res[0], kf_res[1])
 
-    # N12/N14/N17-N20/H28/N34: Ed25519 Implementation Bug Audit
+    # N12/N14/N17-N20/H28/N34: Ed25519 Implementation Bug Audit + N23 Output S Bit-Fault
     impl_hit, impl_warns = adv.check_ed25519_impl_bugs(data, verify_ed25519_key)
+    s_flt_warns = adv.check_output_s_bit_fault_ed(data)
+    impl_warns = impl_warns + s_flt_warns
     if impl_warns:
         print("  [ED25519 IMPL WARNINGS] " + " | ".join(impl_warns))
     if impl_hit is not None:
@@ -1048,6 +1050,11 @@ def run_ed25519_audit(
     dbf_res = adv.check_double_bit_fault_ed(data, verify_ed25519_key)
     if dbf_res is not None:
         return _report_hit(dbf_res[0], dbf_res[1])
+
+    # N24: Arbitrary 1-Byte Fault (r_j = r_i +/- v*2^(8k)) via Nibble MitM
+    bf_res = adv.check_byte_fault_nibble_mitm_ed(data, verify_ed25519_key)
+    if bf_res is not None:
+        return _report_hit(bf_res[0], bf_res[1])
 
     # N22: BSGS 20-bit Small Nonce & Small Adjacent Diff
     bsgs_res = adv.check_small_nonce_bsgs_ed(data, verify_ed25519_key)
@@ -1156,6 +1163,18 @@ def run_ed25519_audit(
                         return _report_hit(res[0], f"ED25519_XRAY_NONCONVEX_H{h_mul}")
         elif br.get("suspect"):
             append_hit_log(suspects_log, csv_path, "ED25519_GREY_ZONE_SUSPECT", f"h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}")
+        elif n >= 220:
+            # N43 + N44: Sliding-Window Haar Wavelet + CUSUM Local RNG Burst Scanner
+            burst = adv.scan_local_burst_and_changepoint_ed(data["t_list"], data["u_list"], _run_gpu_xray_batch_ed)
+            if burst["burst_found"]:
+                bw0, bw1 = burst["best_window"]
+                print(
+                    f"  [N43/N44 LOCAL BURST HIT] window=[{bw0}:{bw1}] | SNR={burst['best_snr']:.2f} "
+                    f"| Haar={burst['max_haar_contrast']:.2f} | CUSUM_win={burst['cusum_peak_idx']}"
+                )
+                res_b = solve_msb_bkz_ed(data["t_list"][bw0:bw1], data["u_list"][bw0:bw1], data, d_approx=burst["d_approx"])
+                if res_b is not None:
+                    return _report_hit(res_b[0], f"ED25519_N43_N44_LOCAL_BURST_MSB_{res_b[1]}b", f"Window: [{bw0}:{bw1}]")
     elif 15 <= n < 60:
         # Small-sample fallback: direct RFC 8032 clamped-scalar BKZ-24 (251-bit target, +1b gain over mod L)
         t_sm = time.perf_counter()

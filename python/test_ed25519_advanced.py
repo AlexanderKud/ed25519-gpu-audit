@@ -96,7 +96,7 @@ def run_all_tests():
         print(f"  [PASS {passed:02d}] {name:<34s} | {dt*1000:7.1f} ms | {detail}")
 
     print("================================================================================")
-    print(" Ed25519 Advanced Hypotheses — 25-Case Zero-Knowledge Verification Suite")
+    print(" Ed25519 Advanced Hypotheses — 31-Case Zero-Knowledge Verification Suite")
     print("================================================================================")
 
     # 1. CLEAN CONTROL (0 false positives across ALL detectors!)
@@ -108,6 +108,8 @@ def run_all_tests():
     assert adv.check_ed25519_impl_bugs(d_clean, ea.verify_ed25519_key) == (None, [])
     assert adv.check_point_relations_ed(d_clean, ea.verify_ed25519_key) is None
     assert adv.check_double_bit_fault_ed(d_clean, ea.verify_ed25519_key) is None
+    assert adv.check_byte_fault_nibble_mitm_ed(d_clean, ea.verify_ed25519_key) is None
+    assert adv.check_output_s_bit_fault_ed(d_clean) == []
     assert adv.check_small_nonce_bsgs_ed(d_clean, ea.verify_ed25519_key) is None
     assert adv.check_algebraic_prng_ed(d_clean, ea.verify_ed25519_key) is None
     assert not adv.check_bit_entropy_and_autocorr_ed(d_clean)["anomaly"]
@@ -372,6 +374,83 @@ def run_all_tests():
     rec_keys = {a for _, a, _ in mk}
     assert ak1 in rec_keys, f"N49 Full GPU Peeling failed: got {len(rec_keys)} keys, snr={br['snr_h1']:.2f}"
     _ok("25_N49_FULL_252B_GPU_PEELING", f"EXACT 252-bit key recovered with ZERO BKZ! (matches={mk[0][2]})", time.perf_counter() - t0)
+
+    # 26. N10: Mobius fractional-linear PRNG r_{i+1} = (alpha*r_i + beta) / (gamma*r_i + delta) mod L
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    al, be, ga, de = [secrets.randbelow(ED_L - 2) + 2 for _ in range(4)]
+    rs = [secrets.randbelow(ED_L - 2) + 2]
+    for _ in range(8):
+        x = rs[-1]
+        rs.append(((al * x + be) * pow((ga * x + de) % ED_L, -1, ED_L)) % ED_L)
+    res = adv.check_algebraic_prng_ed(_make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert res is not None and res[0] == a_mod, f"N10 failed: {res}"
+    _ok("26_N10_MOBIUS_PRNG", res[1], time.perf_counter() - t0)
+
+    # 27. N23: Output S single-bit fault localization (S_5' = S_5 + 2^142)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(12)]
+    d_sflt = _make_dataset(a_mod, rs, include_pubkey=True)
+    d_sflt["S_list"][5] = (d_sflt["S_list"][5] + (1 << 142)) % ED_L
+    hits_s = adv.check_output_s_bit_fault_ed(d_sflt)
+    assert len(hits_s) == 1 and "row=5" in hits_s[0] and "+2^142" in hits_s[0], f"N23 failed: {hits_s}"
+    _ok("27_N23_OUTPUT_S_BIT_FAULT", hits_s[0], time.perf_counter() - t0)
+
+    # 28. N24: Arbitrary 1-Byte Fault (r_10 = r_9 + 0xD7 * 2^(8*19) -> 6 bits flipped!)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(18)]
+    rs[10] = (rs[9] + 0xD7 * (1 << (8 * 19))) % ED_L
+    d_bf = _make_dataset(a_mod, rs)
+    assert adv.check_double_bit_fault_ed(d_bf, ea.verify_ed25519_key) is None  # 6 bits > 2 bits!
+    res = adv.check_byte_fault_nibble_mitm_ed(d_bf, ea.verify_ed25519_key)
+    assert res is not None and res[0] == a_mod, f"N24 failed: {res}"
+    _ok("28_N24_BYTE_FAULT_NIBBLE_MITM", res[1], time.perf_counter() - t0)
+
+    # 29. N29: Cross-Key Negated Nonce Graph (R_B = -R_A & R_B' = -R_A' -> both keys solved!)
+    t0 = time.perf_counter()
+    _, a1 = _rand_clamped()
+    _, a2 = _rand_clamped()
+    r_x, r_y = secrets.randbelow(ED_L - 1) + 1, secrets.randbelow(ED_L - 1) + 1
+    rs1 = [r_x, r_y] + [secrets.randbelow(ED_L - 1) + 1 for _ in range(8)]
+    rs2 = [(-r_x) % ED_L, (-r_y) % ED_L] + [secrets.randbelow(ED_L - 1) + 1 for _ in range(8)]
+    rec = adv.check_cross_key_reuse_graph({"wA": _make_dataset(a1, rs1), "wB": _make_dataset(a2, rs2)}, ea.verify_ed25519_key)
+    assert rec["wA"][0] == a1 and rec["wB"][0] == a2, f"N29 failed: {rec}"
+    _ok("29_N29_CROSS_KEY_NEGATED_R", rec["wA"][1], time.perf_counter() - t0)
+
+    # 30. N30: Cross-Key Doubled Nonce Graph (R_B = [2]R_A & R_B' = [2]R_A' -> both keys solved!)
+    t0 = time.perf_counter()
+    _, a1 = _rand_clamped()
+    _, a2 = _rand_clamped()
+    r_x, r_y = secrets.randbelow(ED_L - 1) + 1, secrets.randbelow(ED_L - 1) + 1
+    rs1 = [r_x, r_y] + [secrets.randbelow(ED_L - 1) + 1 for _ in range(8)]
+    rs2 = [(2 * r_x) % ED_L, (2 * r_y) % ED_L] + [secrets.randbelow(ED_L - 1) + 1 for _ in range(8)]
+    rec = adv.check_cross_key_reuse_graph({"wA": _make_dataset(a1, rs1), "wB": _make_dataset(a2, rs2)}, ea.verify_ed25519_key)
+    assert rec["wA"][0] == a1 and rec["wB"][0] == a2, f"N30 failed: {rec}"
+    _ok("30_N30_CROSS_KEY_DOUBLED_R", rec["wA"][1], time.perf_counter() - t0)
+
+    # 31. N43 + N44: Local RNG Burst (80 bad 8b MSB sigs hidden inside 420 clean sigs!)
+    t0 = time.perf_counter()
+    _, a_mod = _rand_clamped()
+    rs_burst = (
+        [secrets.randbelow(ED_L - 1) + 1 for _ in range(180)]
+        + [secrets.randbelow((ED_L >> 8) - 1) + 1 for _ in range(80)]
+        + [secrets.randbelow(ED_L - 1) + 1 for _ in range(240)]
+    )
+    d_burst = _make_dataset(a_mod, rs_burst)
+    burst = adv.scan_local_burst_and_changepoint_ed(
+        d_burst["t_list"], d_burst["u_list"], ea._run_gpu_xray_batch_ed, win_size=80
+    )
+    assert burst["burst_found"], f"N43/N44 missed hidden burst: {burst}"
+    bw0, bw1 = burst["best_window"]
+    sol_b = ea.solve_msb_bkz_ed(d_burst["t_list"][bw0:bw1], d_burst["u_list"][bw0:bw1], d_burst, d_approx=burst["d_approx"])
+    assert sol_b is not None and sol_b[0] == a_mod, f"N43/N44 burst BKZ failed: {sol_b}"
+    _ok(
+        "31_N43_N44_HIDDEN_LOCAL_BURST",
+        f"win=[{bw0}:{bw1}] SNR={burst['best_snr']:.1f} Haar={burst['max_haar_contrast']:.1f} -> KEY RECOVERED!",
+        time.perf_counter() - t0,
+    )
 
     print("================================================================================")
     print(f" ALL {passed}/{total} ZERO-KNOWLEDGE ADVANCED ED25519 TESTS PASSED in {time.perf_counter()-t_start:.2f}s!")
