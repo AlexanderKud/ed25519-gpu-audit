@@ -299,6 +299,7 @@ def fetch_address_sigs_rpc(
     delay_s: float = 0.25,
     verify: bool = False,
     max_retries: int = 6,
+    all_signers: bool = False,
 ) -> List[Dict]:
     """Fetch up to `limit` transactions for `address` via Solana JSON-RPC and extract (R, S, h)."""
     sig_infos = []
@@ -319,6 +320,7 @@ def fetch_address_sigs_rpc(
 
     print(f"[RPC] Fetched {len(sig_infos)} transaction signatures for {address}. Downloading raw txs...")
     records: List[Dict] = []
+    total_parsed = 0
     for idx, info in enumerate(sig_infos, 1):
         tx_sig = info["signature"]
         try:
@@ -330,12 +332,19 @@ def fetch_address_sigs_rpc(
             if tx_res and isinstance(tx_res.get("transaction"), list):
                 raw = base64.b64decode(tx_res["transaction"][0])
                 recs = parse_solana_raw_tx(raw, verify=verify)
-                records.extend(r for r in recs if r["pubkey_b58"] == address)
+                total_parsed += len(recs)
+                if all_signers:
+                    records.extend(recs)
+                else:
+                    records.extend(r for r in recs if r["pubkey_b58"] == address)
         except Exception as e:
             print(f"  [WARN] tx {tx_sig[:12]}... skipped: {e}")
         if idx % 25 == 0 or idx == len(sig_infos):
-            print(f"  [PROGRESS] {idx}/{len(sig_infos)} txs -> {len(records)} matching Ed25519 sigs")
+            print(f"  [PROGRESS] {idx}/{len(sig_infos)} txs -> {len(records)} matched (total parsed signers: {total_parsed})")
         time.sleep(delay_s)
+    if total_parsed > 0 and len(records) == 0 and not all_signers:
+        print(f"  [INFO] Parsed {total_parsed} valid signer(s), but 0 were signed by {address} "
+              f"(likely incoming-only txs, PDA, or program account; use --all-signers to keep all signers).")
     return records
 
 
@@ -413,6 +422,7 @@ def main():
     ap.add_argument("--out", type=str, default="", help="Output single CSV path (R,S,h)")
     ap.add_argument("--out-dir", type=str, default="", help="Output directory for per-signer CSVs")
     ap.add_argument("--verify", action="store_true", help="Cryptographically verify every parsed signature ([S]B == R+[h]A)")
+    ap.add_argument("--all-signers", action="store_true", help="Keep signatures of ALL signers in fetched txs (not only --address)")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic Legacy & Versioned v0 self-test")
     args = ap.parse_args()
 
@@ -425,7 +435,8 @@ def main():
         records = parse_offline_file(args.file, verify=args.verify)
     elif args.rpc and args.address:
         records = fetch_address_sigs_rpc(
-            args.rpc, args.address, limit=args.limit, delay_s=args.delay, verify=args.verify, max_retries=args.retries
+            args.rpc, args.address, limit=args.limit, delay_s=args.delay,
+            verify=args.verify, max_retries=args.retries, all_signers=args.all_signers,
         )
     elif args.rpc and args.slot >= 0:
         records = fetch_slot_sigs_rpc(args.rpc, args.slot, verify=args.verify, max_retries=args.retries)
