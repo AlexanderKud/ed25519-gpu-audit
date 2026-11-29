@@ -410,10 +410,33 @@ def run_self_test():
     print("ALL SOLANA PARSER SELF-TESTS PASSED 100%!")
 
 
+def _load_env_rpc() -> str:
+    """Load HELIUS_RPC or SOLANA_RPC_URL from environment or local gitignored .env file."""
+    for key in ("HELIUS_RPC", "SOLANA_RPC_URL"):
+        v = os.environ.get(key, "").strip()
+        if v:
+            return v
+    env_path = os.path.join(os.path.dirname(SCRIPT_DIR), ".env")
+    if os.path.isfile(env_path):
+        with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                ln = raw.strip()
+                if not ln or ln.startswith("#") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k in ("HELIUS_RPC", "SOLANA_RPC_URL") and v:
+                    if v.startswith("wss://"):
+                        v = "https://" + v[6:]
+                    return v
+    return ""
+
+
 def main():
     ap = argparse.ArgumentParser(description="Solana Ed25519 Transaction Signature Parser (Legacy & v0)")
     ap.add_argument("--file", type=str, default="", help="Offline file of base64 txs or JSON-RPC JSONL")
-    ap.add_argument("--rpc", type=str, default="", help="Solana JSON-RPC URL (e.g. https://api.mainnet-beta.solana.com)")
+    ap.add_argument("--rpc", type=str, default="", help="Solana JSON-RPC URL (default: auto-loads HELIUS_RPC from .env/env)")
     ap.add_argument("--address", type=str, default="", help="Base58 Solana signer pubkey to fetch/filter")
     ap.add_argument("--slot", type=int, default=-1, help="Solana block slot number to parse via getBlock")
     ap.add_argument("--limit", type=int, default=200, help="Max transactions to fetch for --address (default: 200)")
@@ -426,9 +449,14 @@ def main():
     ap.add_argument("--self-test", action="store_true", help="Run synthetic Legacy & Versioned v0 self-test")
     args = ap.parse_args()
 
-    if args.self_test or (not args.file and not args.rpc):
+    if args.self_test or (not args.file and not args.rpc and not args.address and args.slot < 0):
         run_self_test()
         return
+
+    if not args.rpc and not args.file:
+        args.rpc = _load_env_rpc()
+        if args.rpc:
+            print("[ENV] Loaded RPC URL from environment / .env")
 
     records: List[Dict] = []
     if args.file:
