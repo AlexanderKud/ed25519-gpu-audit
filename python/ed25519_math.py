@@ -54,9 +54,10 @@ def point_add(P: Tuple[int, int, int, int], Q: Tuple[int, int, int, int]) -> Tup
     return ((E * F) % ED_P, (G * H) % ED_P, (F * G) % ED_P, (E * H) % ED_P)
 
 
-def point_mul(k: int, P: Tuple[int, int, int, int] = ED_B) -> Tuple[int, int, int, int]:
-    """Scalar multiplication [k]P on Ed25519."""
-    k = k % ED_L
+def point_mul(k: int, P: Tuple[int, int, int, int] = ED_B, reduce_mod_l: bool = True) -> Tuple[int, int, int, int]:
+    """Scalar multiplication [k]P on Ed25519. Pass reduce_mod_l=False for cofactor/torsion checks ([L]P)."""
+    if reduce_mod_l:
+        k = k % ED_L
     Q = ED_ID
     R = P
     while k > 0:
@@ -131,8 +132,8 @@ def point_has_torsion8(P: Tuple[int, int, int, int]) -> Tuple[bool, bool]:
     P8 = point_add(P4, P4)
     if is_identity(P8):
         return True, (not is_identity(P))
-    # For valid curve points, [L]P == ID iff P is in the prime-order subgroup
-    PL = point_mul(ED_L, P)
+    # For valid curve points, [L]P == ID iff P is in the prime-order subgroup (MUST NOT reduce L mod L!)
+    PL = point_mul(ED_L, P, reduce_mod_l=False)
     return False, (not is_identity(PL))
 
 

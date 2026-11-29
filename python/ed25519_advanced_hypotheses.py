@@ -1634,4 +1634,14 @@ def check_breitner_heninger_fast_lll_ed(
             )
             if hit is not None:
                 return hit, f"BREITNER_HENINGER_FAST_LLL_MSB_{bits}b(m={m_use}, {mode})"
+            # X59: Exact HKZ reduction (BKZ with block_size=dim) for small dimensions dim <= 16 (~15 ms)
+            if dim <= 16:
+                from fpylll import BKZ
+                BKZ.reduction(M, BKZ.Param(block_size=dim, max_loops=1, float_type="ld"))
+                hit = bdd_predicate_search_ed(
+                    M, m_use, W_d, W_t, 0, data, verify_fn,
+                    mode=mode, max_enum=128, enable_enum=True,
+                )
+                if hit is not None:
+                    return hit, f"X59_HKZ_EXACT_SVP_MSB_{bits}b(m={m_use}, {mode})"
     return None

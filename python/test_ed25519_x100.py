@@ -33,7 +33,7 @@ def run_x100_tests():
         print(f"  [PASS {passed:02d}] {name:<34s} | {dt*1000:7.1f} ms | {detail}")
 
     print("================================================================================")
-    print(" Ed25519 X1-X100 & Y1-Y100 Solvers — 30-Case Zero-Knowledge Verification Suite")
+    print(" Ed25519 X1-X100 & Y1-Y100 Solvers — 37-Case Zero-Knowledge Verification Suite")
     print("================================================================================")
 
     # 1. Clean control (0 false positives across all X100 solvers & info-theory checks)
@@ -353,6 +353,97 @@ def run_x100_tests():
     inf_tr = x100.check_x100_info_theory_audit_ed(d_tr)
     assert any("X73_" in f for f in inf_tr["flags"]) and any("Y61_" in f for f in inf_tr["flags"]), f"X73/Y61 failed: {inf_tr}"
     _ok("30_X73_RUNS_Y61_HURST", " | ".join(f for f in inf_tr["flags"] if f.startswith(("X73", "Y61"))), time.perf_counter() - t0)
+
+    # 31. Y45: General E[8] Torsion-4/8 Coset Nonce Reuse ([8]R_i == [8]R_j with R_i != R_j!)
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(12)]
+    rs[9] = rs[3]
+    d_y45 = t_adv._make_dataset(a_mod, rs)
+    # Construct exact order-4 torsion point T_4 = (sqrt(-1) mod p, 0) in extended coords (I, 0, 1, 0)
+    I_sq = pow(2, (ed.ED_P - 1) // 4, ed.ED_P)
+    T4_pt = (I_sq, 0, 1, 0)
+    R9_pt = ed.decode_point(bytes.fromhex(d_y45["R_hex_list"][9]))
+    R9_shifted = ed.encode_point(ed.point_add(R9_pt, T4_pt))
+    assert R9_shifted.hex() != d_y45["R_hex_list"][3]
+    d_y45["R_hex_list"][9] = R9_shifted.hex()
+    d_y45["R_int_list"][9] = int.from_bytes(R9_shifted, "little")
+    d_y45["duplicates"] = []
+    hit, _ = x100.check_x100_direct_and_point_solvers_ed(d_y45, ea.verify_ed25519_key)
+    assert hit is not None and hit[0] == a_mod, f"Y45 failed: {hit}"
+    _ok("31_Y45_TORSION8_COSET_REUSE", hit[1], time.perf_counter() - t0)
+
+    # 32. X5/X8: 4-bit wNAF Add-Skip / Sign-Flip Fault (r_7 = r_6 + 13 * 2^147)
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(16)]
+    rs[7] = (rs[6] + (13 << 147)) % ED_L
+    hit, _ = x100.check_x100_direct_and_point_solvers_ed(t_adv._make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert hit is not None and hit[0] == a_mod, f"X5/X8 failed: {hit}"
+    _ok("32_X5_X8_WNAF4_FAULT", hit[1], time.perf_counter() - t0)
+
+    # 33. X14: Quadratic-Inversive PRNG r_{i+1} = alpha * r_i^-2 + beta mod L (deg 5 poly!)
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    al, be = secrets.randbelow(ED_L - 2) + 2, secrets.randbelow(ED_L - 1) + 1
+    rs = [secrets.randbelow(ED_L - 2) + 2]
+    for _ in range(7):
+        inv_sq = pow((rs[-1] * rs[-1]) % ED_L, -1, ED_L)
+        rs.append((al * inv_sq + be) % ED_L)
+    res = x100.check_x100_algebraic_prngs_ed(t_adv._make_dataset(a_mod, rs), ea.verify_ed25519_key)
+    assert res is not None and res[0] == a_mod, f"X14 failed: {res}"
+    _ok("33_X14_QUADRATIC_INVERSIVE", res[1], time.perf_counter() - t0)
+
+    # 34. X36: BLAKE2b(0^32 || M) zero-prefix nonce (1-sig recovery!)
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    msgs = [f"b2b_msg_{i}".encode() for i in range(8)]
+    rs = [int.from_bytes(hashlib.blake2b(b"\x00" * 32 + m).digest(), "little") % ED_L for m in msgs]
+    hit, _ = x100.check_x100_direct_and_point_solvers_ed(t_adv._make_dataset(a_mod, rs, msgs=msgs), ea.verify_ed25519_key)
+    assert hit is not None and hit[0] == a_mod, f"X36 failed: {hit}"
+    _ok("34_X36_BLAKE2B_ZERO_PREFIX", hit[1], time.perf_counter() - t0)
+
+    # 35. X37 + X39: Wrong challenge order H(M||R||A) & Big-Endian h warnings
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    A_b = ed.encode_point(ed.point_mul(a_mod, ed.ED_B))
+    msgs = [f"ord_m_{i}".encode() for i in range(8)]
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(8)]
+    r0_b = ed.encode_point(ed.point_mul(rs[0], ed.ED_B))
+    h_ord = int.from_bytes(hashlib.sha512(msgs[0] + r0_b + A_b).digest(), "little") % ED_L
+    _, w_ord = x100.check_x100_direct_and_point_solvers_ed(
+        t_adv._make_dataset(a_mod, rs, msgs=msgs, override_h=[h_ord] + [None] * 7, include_pubkey=True), ea.verify_ed25519_key
+    )
+    h_be = int.from_bytes(hashlib.sha512(r0_b + A_b + msgs[0]).digest(), "big") % ED_L
+    _, w_be = x100.check_x100_direct_and_point_solvers_ed(
+        t_adv._make_dataset(a_mod, rs, msgs=msgs, override_h=[h_be] + [None] * 7, include_pubkey=True), ea.verify_ed25519_key
+    )
+    assert any("X37_" in w for w in w_ord) and any("X39_" in w for w in w_be), f"X37/X39 failed: {w_ord}, {w_be}"
+    _ok("35_X37_ORDER_X39_BE_CHALLENGE", f"{w_ord[0]} | {w_be[0]}", time.perf_counter() - t0)
+
+    # 36. Y96: Pubkey torsion-8 audit (A' = A + T_8)
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(8)]
+    d_pk = t_adv._make_dataset(a_mod, rs, include_pubkey=True)
+    A_pt = ed.decode_point(bytes.fromhex(d_pk["pubkey_hex"]))
+    A_tor = ed.encode_point(ed.point_add(A_pt, T4_pt))
+    d_pk["pubkey_hex"] = A_tor.hex()
+    _, w_pk = x100.check_x100_direct_and_point_solvers_ed(d_pk, ea.verify_ed25519_key)
+    assert "Y96_PUBKEY_A_HAS_TORSION8" in w_pk, f"Y96 failed: {w_pk}"
+    _ok("36_Y96_PUBKEY_TORSION8_AUDIT", w_pk[0], time.perf_counter() - t0)
+
+    # 37. X72 + X75: Markov nibble transition chi2 + Longest bit run (>=34)
+    t0 = time.perf_counter()
+    _, a_mod = t_adv._rand_clamped()
+    rs = [secrets.randbelow(ED_L - 1) + 1 for _ in range(80)]
+    d_mk = t_adv._make_dataset(a_mod, rs)
+    # Inject 48-bit zero run + structured repeating nibble pattern 0x5A
+    d_mk["S_list"] = [((int.from_bytes(b"\x5a" * 31, "little")) ^ (i << 80)) % ED_L for i in range(80)]
+    d_mk["S_list"][3] &= ~(((1 << 48) - 1) << 20)
+    inf_mk = x100.check_x100_info_theory_audit_ed(d_mk)
+    assert any("X72_" in f for f in inf_mk["flags"]) and any("X75_" in f for f in inf_mk["flags"]), f"X72/X75 failed: {inf_mk}"
+    _ok("37_X72_MARKOV_X75_LONGEST_RUN", " | ".join(f for f in inf_mk["flags"] if f.startswith(("X72", "X75"))), time.perf_counter() - t0)
 
     print("================================================================================")
     print(f" ALL {passed}/{total} ZERO-KNOWLEDGE X1-X100 & Y1-Y100 TESTS PASSED in {time.perf_counter()-t_start:.2f}s!")

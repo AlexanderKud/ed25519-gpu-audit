@@ -40,6 +40,34 @@ _RFC8032_TEST_SEEDS = [
 
 _RFC8032_KEY_CACHE: Optional[Dict[str, Tuple[int, str]]] = None
 _DEC_TIME_TBL_CACHE: Optional[Dict[bytes, Tuple[int, str]]] = None
+_WNAF4_TBL_CACHE: Optional[Dict[bytes, Tuple[int, str]]] = None
+
+
+def _get_wnaf4_fault_table() -> Dict[bytes, Tuple[int, str]]:
+    """
+    X5 + X8: Precompute 4-bit wNAF Add-Skip / Sign-Flip table (+/- d * 2^b for d in {3,5,7,9,11,13,15}, b in 0..247).
+    3,472 Edwards points generated via fast doublings + 1 Montgomery batch inversion (~25 ms once, O(1) lookup!).
+    """
+    global _WNAF4_TBL_CACHE
+    if _WNAF4_TBL_CACHE is not None:
+        return _WNAF4_TBL_CACHE
+    pts = []
+    meta = []
+    for d in (3, 5, 7, 9, 11, 13, 15):
+        P = ed.point_mul(d, ed.ED_B)
+        for b in range(248):
+            val = (d << b) % ED_L
+            pts.append(P)
+            meta.append((val, f"+{d}*2^{b}"))
+            pts.append(ed.point_neg(P))
+            meta.append(((ED_L - val) % ED_L, f"-{d}*2^{b}"))
+            P = ed.point_add(P, P)
+    tbl: Dict[bytes, Tuple[int, str]] = {}
+    for enc, m in zip(adv.batch_encode_points(pts), meta):
+        if enc not in tbl:
+            tbl[enc] = m
+    _WNAF4_TBL_CACHE = tbl
+    return tbl
 
 
 def _get_rfc8032_key_dict() -> Dict[str, Tuple[int, str]]:
@@ -222,6 +250,19 @@ def check_x100_algebraic_prngs_ed(
         if res is not None:
             return res
 
+    # X14: Quadratic-Inversive PRNG r_{i+1} = alpha * r_i^-2 + beta (mod L) (4 sigs -> 3x3 det, deg <= 5)
+    for i in range(min(n - 3, 4)):
+        rs = [_r_poly(i + k) for k in range(4)]
+        sq = [adv._poly_mul(r, r) for r in rs[:3]]
+        mat = [
+            [adv._poly_mul(sq[0], rs[1]), sq[0], [1]],
+            [adv._poly_mul(sq[1], rs[2]), sq[1], [1]],
+            [adv._poly_mul(sq[2], rs[3]), sq[2], [1]],
+        ]
+        res = _test_roots(adv._poly_det(mat), f"X14_QUADRATIC_INVERSIVE_PRNG(row {i})")
+        if res is not None:
+            return res
+
     return None
 
 
@@ -358,9 +399,17 @@ def check_x100_direct_and_point_solvers_ed(
             if verify_fn(a_c, data, 4):
                 return (a_c, lbl), warns
 
-    # X34 & X35: Secretless hash nonce r = SHA512/SHA256(A) or SHA512/SHA256(M_i)
+    # X34, X35, X36, X37, X39: Secretless hash nonces, BLAKE2b/SHA256 zero-prefix & challenge order/endianness bugs
     if pub_hex:
         pub_b = bytes.fromhex(pub_hex)
+        # Y96: Pubkey subgroup / torsion audit ([8]A != O and [L]A == O)
+        A_sub = ed.decode_point(pub_b)
+        if A_sub is not None:
+            is_low8_a, has_t8_a = ed.point_has_torsion8(A_sub)
+            if is_low8_a:
+                warns.append("Y96_LOW_ORDER_PUBKEY_A_IN_E8")
+            elif has_t8_a:
+                warns.append("Y96_PUBKEY_A_HAS_TORSION8")
         for h_fn, h_name in ((hashlib.sha512, "SHA512"), (hashlib.sha256, "SHA256")):
             r_g = int.from_bytes(h_fn(pub_b).digest(), "little") % ED_L
             if ed.encode_point(ed.point_mul(r_g, ed.ED_B)).hex() == R_hex[0] and H[0] != 0:
@@ -370,15 +419,31 @@ def check_x100_direct_and_point_solvers_ed(
 
     msgs = data.get("msg_list")
     if msgs and len(msgs) == n:
+        zero32 = b"\x00" * 32
         for i in range(min(n, 8)):
             if H[i] == 0:
                 continue
-            for h_fn, h_name in ((hashlib.sha512, "SHA512"), (hashlib.sha256, "SHA256")):
-                r_g = int.from_bytes(h_fn(msgs[i]).digest(), "little") % ED_L
+            for r_g, lbl_h in (
+                (int.from_bytes(hashlib.sha512(msgs[i]).digest(), "little") % ED_L, f"X35_SECRETLESS_SHA512_MSG_NONCE(row {i})"),
+                (int.from_bytes(hashlib.sha256(msgs[i]).digest(), "little") % ED_L, f"X35_SECRETLESS_SHA256_MSG_NONCE(row {i})"),
+                (int.from_bytes(hashlib.blake2b(zero32 + msgs[i]).digest(), "little") % ED_L, f"X36_BLAKE2B_ZERO_PREFIX_NONCE(row {i})"),
+                (int.from_bytes(hashlib.sha256(zero32 + msgs[i]).digest(), "little") % ED_L, f"X36_SHA256_ZERO_PREFIX_NONCE(row {i})"),
+            ):
                 if ed.encode_point(ed.point_mul(r_g, ed.ED_B)).hex() == R_hex[i]:
                     a_c = ((S[i] - r_g) * pow(H[i], -1, ED_L)) % ED_L
                     if verify_fn(a_c, data, 4):
-                        return (a_c, f"X35_SECRETLESS_{h_name}_MSG_NONCE(row {i})"), warns
+                        return (a_c, lbl_h), warns
+        # X37 & X39: Wrong challenge argument order H(M||R||A) / H(A||R||M) or Big-Endian h
+        if pub_hex:
+            r0_b = bytes.fromhex(R_hex[0])
+            a0_b = bytes.fromhex(pub_hex)
+            m0_b = msgs[0]
+            if H[0] == int.from_bytes(hashlib.sha512(m0_b + r0_b + a0_b).digest(), "little") % ED_L:
+                warns.append("X37_CHALLENGE_ORDER_BUG(H(M||R||A))")
+            elif H[0] == int.from_bytes(hashlib.sha512(a0_b + r0_b + m0_b).digest(), "little") % ED_L:
+                warns.append("X37_CHALLENGE_ORDER_BUG(H(A||R||M))")
+            if H[0] == int.from_bytes(hashlib.sha512(r0_b + a0_b + m0_b).digest(), "big") % ED_L:
+                warns.append("X39_BIG_ENDIAN_CHALLENGE_H")
 
     # X4/X21 ([2]R_j + B), X23 ([4]R_i, [8]R_i), X22 (R_k = R_i - R_j), X26/X27 (10^k & time offsets)
     lim = min(n, 80)
@@ -421,8 +486,29 @@ def check_x100_direct_and_point_solvers_ed(
                         return (a_c, f"X23_QUADRUPLED_NONCE(R_{j_hit}=[4]R_{i})"), warns
 
         oct_pts = [ed.point_add(p, p) for p in quad_pts]
-        for idx_v, enc in enumerate(adv.batch_encode_points(oct_pts)):
+        oct_encs = adv.batch_encode_points(oct_pts)
+        # Y45: General E[8] torsion-shifted nonce reuse ([8]R_i == [8]R_j with R_i != R_j => r_i == r_j mod L!)
+        seen_oct: Dict[bytes, int] = {}
+        for idx_v, enc in enumerate(oct_encs):
             i = valid_i[idx_v]
+            if enc in seen_oct:
+                i0 = seen_oct[enc]
+                if R_hex[i0] != R_hex[i]:
+                    dh = (H[i0] - H[i]) % ED_L
+                    if dh != 0:
+                        a_c = ((S[i0] - S[i]) * pow(dh, -1, ED_L)) % ED_L
+                        # Verify on independent non-torsion rows (since row i or i0 carries torsion T_8!)
+                        ok_cnt = 0
+                        for rk_idx in range(n):
+                            if rk_idx in (i0, i):
+                                continue
+                            rk = (S[rk_idx] - H[rk_idx] * a_c) % ED_L
+                            if ed.encode_point(ed.point_mul(rk, ed.ED_B)).hex() == R_hex[rk_idx]:
+                                ok_cnt += 1
+                                if ok_cnt >= 3:
+                                    return (a_c, f"Y45_TORSION8_COSET_NONCE_REUSE(rows {i0},{i})"), warns
+            else:
+                seen_oct[enc] = i
             j_hit = hex_to_idx.get(enc.hex())
             if j_hit is not None and j_hit != i:
                 dh = (H[j_hit] - 8 * H[i]) % ED_L
@@ -431,8 +517,9 @@ def check_x100_direct_and_point_solvers_ed(
                     if verify_fn(a_c, data, 4):
                         return (a_c, f"X23_OCTUPLED_NONCE(R_{j_hit}=[8]R_{i})"), warns
 
-        # X26/X27: Decimal 10^k & time-constant offsets on adjacent pairs
+        # X26/X27: Decimal 10^k & time-constant offsets + X5/X8 wNAF-4 Add-Skip/Sign-Flip Fault on adjacent pairs
         dec_tbl = _get_decimal_and_time_offset_table()
+        wnaf_tbl = _get_wnaf4_fault_table()
         adj_diffs = []
         adj_idx = []
         for idx_v in range(len(valid_i) - 1):
@@ -442,13 +529,15 @@ def check_x100_direct_and_point_solvers_ed(
                 adj_idx.append((i0, i1))
         if adj_diffs:
             for (i0, i1), enc in zip(adj_idx, adv.batch_encode_points(adj_diffs)):
-                if enc in dec_tbl:
-                    delta, lbl = dec_tbl[enc]
+                hit_tbl = dec_tbl.get(enc) or wnaf_tbl.get(enc)
+                if hit_tbl is not None:
+                    delta, lbl = hit_tbl
                     dh = (H[i1] - H[i0]) % ED_L
                     if dh != 0:
                         a_c = ((S[i1] - S[i0] - delta) * pow(dh, -1, ED_L)) % ED_L
                         if verify_fn(a_c, data, 4):
-                            return (a_c, f"X26_X27_DECIMAL_TIME_OFFSET({lbl}, rows {i0},{i1})"), warns
+                            tag = "X5_X8_WNAF4_FAULT" if "*2^" in lbl else "X26_X27_DECIMAL_TIME_OFFSET"
+                            return (a_c, f"{tag}({lbl}, rows {i0},{i1})"), warns
 
         # X22: Difference triad R_k = R_i - R_j & X25: Symmetric triad R_i + R_k = [2]R_j (first 32 points)
         dbl_hex_map = {enc.hex(): valid_i[idx_v] for idx_v, enc in enumerate(adv.batch_encode_points(dbl_pts))}
@@ -702,6 +791,46 @@ def check_x100_info_theory_audit_ed(data: Dict) -> Dict:
         out["max_bit_z"] = max_bz
         if max_bz >= 4.8:  # Bonferroni-safe across 252 bits (p < 4e-4)
             out["flags"].append(f"Y82_BIT_DECAY_BIAS(bit={max_bp}, Z={max_bz:.2f})")
+
+    # X75: Longest Run of Identical Bits in S stream (expected ~14-16 for 20k bits; >=34 is p < 1e-6)
+    max_run = 0
+    cur_run = 0
+    prev_b = -1
+    for sv in S[:80]:
+        for bit_i in range(252):
+            b = (sv >> bit_i) & 1
+            if b == prev_b:
+                cur_run += 1
+                if cur_run > max_run:
+                    max_run = cur_run
+            else:
+                prev_b = b
+                cur_run = 1
+    out["longest_bit_run"] = max_run
+    if max_run >= 34:
+        out["flags"].append(f"X75_LONGEST_BIT_RUN(len={max_run})")
+
+    # X72: 16x16 Nibble Markov Transition Chi-Squared test on S bytes (df=240; clean ~240 +/- 22; >=360 is >5.5 sigma!)
+    if n >= 60:
+        trans = [0] * 256
+        tot_tr = 0
+        prev_nib = -1
+        for sv in S[:256]:
+            for by in sv.to_bytes(32, "little"):
+                n_lo = by & 0x0F
+                n_hi = by >> 4
+                if prev_nib >= 0:
+                    trans[(prev_nib << 4) | n_lo] += 1
+                    tot_tr += 1
+                trans[(n_lo << 4) | n_hi] += 1
+                tot_tr += 1
+                prev_nib = n_hi
+        if tot_tr >= 2000:
+            exp_c = tot_tr / 256.0
+            chi2 = sum(((c - exp_c) ** 2) / exp_c for c in trans)
+            out["markov_chi2"] = chi2
+            if chi2 >= 380.0:
+                out["flags"].append(f"X72_MARKOV_NIBBLE_CHI2({chi2:.1f})")
 
     if out["flags"]:
         out["anomaly"] = True
