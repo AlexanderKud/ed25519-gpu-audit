@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
@@ -163,17 +164,61 @@ def parse_solana_raw_tx(raw_tx: bytes, verify: bool = False) -> List[Dict]:
     return out
 
 
-def rpc_call(rpc_url: str, method: str, params: list, timeout: float = 20.0) -> Optional[dict]:
+def rpc_call(
+    rpc_url: str,
+    method: str,
+    params: list,
+    timeout: float = 20.0,
+    max_retries: int = 6,
+    base_backoff: float = 1.0,
+) -> Optional[dict]:
+    """Polite Solana JSON-RPC call with HTTP 429 / 5xx exponential backoff and Retry-After support."""
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
-    req = urllib.request.Request(
-        rpc_url, data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": "ed25519-gpu-audit/1.0"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    if "error" in data:
-        raise RuntimeError(f"RPC error ({method}): {data['error']}")
-    return data.get("result")
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            rpc_url, data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "ed25519-gpu-audit/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if "error" in data:
+                err_obj = data["error"]
+                code = err_obj.get("code", 0) if isinstance(err_obj, dict) else 0
+                msg_s = str(err_obj).lower()
+                if code in (429, -32005, -32029) or "too many" in msg_s or "rate" in msg_s:
+                    if attempt < max_retries:
+                        wait_s = min(30.0, base_backoff * (2.0 ** attempt))
+                        print(f"  [429/RATE-LIMIT] {method} retry {attempt + 1}/{max_retries} in {wait_s:.1f}s...")
+                        time.sleep(wait_s)
+                        continue
+                raise RuntimeError(f"RPC error ({method}): {err_obj}")
+            return data.get("result")
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (429, 502, 503, 504) and attempt < max_retries:
+                ra = e.headers.get("Retry-After") if e.headers else None
+                try:
+                    wait_s = float(ra) if ra else (base_backoff * (2.0 ** attempt))
+                except ValueError:
+                    wait_s = base_backoff * (2.0 ** attempt)
+                wait_s = max(0.5, min(60.0, wait_s))
+                print(f"  [HTTP {e.code}] {method} retry {attempt + 1}/{max_retries} in {wait_s:.1f}s...")
+                time.sleep(wait_s)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = e
+            if attempt < max_retries:
+                wait_s = min(30.0, base_backoff * (2.0 ** attempt))
+                print(f"  [NET ERR] {method} retry {attempt + 1}/{max_retries} in {wait_s:.1f}s ({e})...")
+                time.sleep(wait_s)
+                continue
+            raise
+    if last_err:
+        raise last_err
+    return None
 
 
 def write_grouped_csvs(
@@ -248,7 +293,12 @@ def parse_offline_file(path: str, verify: bool = False) -> List[Dict]:
 
 
 def fetch_address_sigs_rpc(
-    rpc_url: str, address: str, limit: int = 200, delay_s: float = 0.15, verify: bool = False
+    rpc_url: str,
+    address: str,
+    limit: int = 200,
+    delay_s: float = 0.25,
+    verify: bool = False,
+    max_retries: int = 6,
 ) -> List[Dict]:
     """Fetch up to `limit` transactions for `address` via Solana JSON-RPC and extract (R, S, h)."""
     sig_infos = []
@@ -258,7 +308,7 @@ def fetch_address_sigs_rpc(
         cfg = {"limit": batch_lim}
         if before:
             cfg["before"] = before
-        res = rpc_call(rpc_url, "getSignaturesForAddress", [address, cfg])
+        res = rpc_call(rpc_url, "getSignaturesForAddress", [address, cfg], max_retries=max_retries)
         if not res:
             break
         sig_infos.extend(res)
@@ -275,6 +325,7 @@ def fetch_address_sigs_rpc(
             tx_res = rpc_call(
                 rpc_url, "getTransaction",
                 [tx_sig, {"encoding": "base64", "maxSupportedTransactionVersion": 0}],
+                max_retries=max_retries,
             )
             if tx_res and isinstance(tx_res.get("transaction"), list):
                 raw = base64.b64decode(tx_res["transaction"][0])
@@ -288,11 +339,12 @@ def fetch_address_sigs_rpc(
     return records
 
 
-def fetch_slot_sigs_rpc(rpc_url: str, slot: int, verify: bool = False) -> List[Dict]:
+def fetch_slot_sigs_rpc(rpc_url: str, slot: int, verify: bool = False, max_retries: int = 6) -> List[Dict]:
     """Fetch all transactions in a Solana block slot and extract every signer's (R, S, h)."""
     blk = rpc_call(
         rpc_url, "getBlock",
         [slot, {"encoding": "base64", "transactionDetails": "full", "rewards": False, "maxSupportedTransactionVersion": 0}],
+        max_retries=max_retries,
     )
     if not blk or not blk.get("transactions"):
         return []
@@ -356,7 +408,8 @@ def main():
     ap.add_argument("--address", type=str, default="", help="Base58 Solana signer pubkey to fetch/filter")
     ap.add_argument("--slot", type=int, default=-1, help="Solana block slot number to parse via getBlock")
     ap.add_argument("--limit", type=int, default=200, help="Max transactions to fetch for --address (default: 200)")
-    ap.add_argument("--delay", type=float, default=0.15, help="Delay between RPC requests in seconds (default: 0.15)")
+    ap.add_argument("--delay", type=float, default=0.25, help="Delay between RPC requests in seconds (default: 0.25)")
+    ap.add_argument("--retries", type=int, default=6, help="Max retries with exponential backoff on HTTP 429/5xx (default: 6)")
     ap.add_argument("--out", type=str, default="", help="Output single CSV path (R,S,h)")
     ap.add_argument("--out-dir", type=str, default="", help="Output directory for per-signer CSVs")
     ap.add_argument("--verify", action="store_true", help="Cryptographically verify every parsed signature ([S]B == R+[h]A)")
@@ -371,9 +424,11 @@ def main():
     if args.file:
         records = parse_offline_file(args.file, verify=args.verify)
     elif args.rpc and args.address:
-        records = fetch_address_sigs_rpc(args.rpc, args.address, limit=args.limit, delay_s=args.delay, verify=args.verify)
+        records = fetch_address_sigs_rpc(
+            args.rpc, args.address, limit=args.limit, delay_s=args.delay, verify=args.verify, max_retries=args.retries
+        )
     elif args.rpc and args.slot >= 0:
-        records = fetch_slot_sigs_rpc(args.rpc, args.slot, verify=args.verify)
+        records = fetch_slot_sigs_rpc(args.rpc, args.slot, verify=args.verify, max_retries=args.retries)
     else:
         print("ERROR: Specify --file, or --rpc with --address / --slot, or --self-test.")
         sys.exit(1)
