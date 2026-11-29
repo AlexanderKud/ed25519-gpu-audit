@@ -46,6 +46,7 @@ if SCRIPT_DIR not in sys.path:
 import ed25519_math as ed
 import ed25519_advanced_hypotheses as adv
 import ed25519_x100_solvers as x100
+import ed25519_research_complete as res_comp
 import toroidal_topo_chaos as ttc
 
 ED_L = ed.ED_L
@@ -1078,6 +1079,19 @@ def run_ed25519_audit(
         msg_xi = " | ".join(x_info["flags"])
         print(f"  [ED25519 INFO-THEORY ALERT X70-X80] {msg_xi}")
         append_hit_log(suspects_log, csv_path, "ED25519_INFO_X70_X80", msg_xi)
+
+    # Y14/Y15 (partially-det repeated msg), Y46 (Montgomery twist Legendre) & X74/Y67/X69/X61 spectral stats
+    pdet = res_comp.check_partially_det_repeated_msg_ed(data, verify_ed25519_key)
+    if pdet is not None:
+        return _report_hit(pdet[0], pdet[1])
+    leg_res = res_comp.check_montgomery_twist_legendre_ed(data)
+    if leg_res["anomaly"]:
+        print(f"  [Y46 MONTGOMERY TWIST ALERT] twist_points={leg_res['twist_cnt']}/{leg_res['checked']}")
+    sp_res = res_comp.check_advanced_spectral_stats_ed(data, slots=data.get("slot_list"))
+    if sp_res["anomaly"]:
+        msg_sp = " | ".join(sp_res["flags"])
+        print(f"  [ED25519 SPECTRAL ALERT X61/X69/X74/Y67] {msg_sp}")
+        append_hit_log(suspects_log, csv_path, "ED25519_SPECTRAL_STATS", msg_sp)
 
     # Breitner-Heninger (2019) Fast LLL + Albrecht-Heninger (2021) BDD-with-Predicate Pre-Filter (4..24 sigs, <15 ms!)
     bh_res = adv.check_breitner_heninger_fast_lll_ed(data, verify_ed25519_key)
