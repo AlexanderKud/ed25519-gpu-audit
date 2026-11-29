@@ -44,6 +44,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import ed25519_math as ed
+import ed25519_advanced_hypotheses as adv
 import toroidal_topo_chaos as ttc
 
 ED_L = ed.ED_L
@@ -1022,13 +1023,52 @@ def run_ed25519_audit(
     if a_nr is not None:
         return _report_hit(a_nr, "ED25519_NONCE_REUSE")
 
+    # H9: Key-Bit Fault (a' = a +/- 2^b on same-nonce pair)
+    kf_res = adv.check_key_bit_fault_ed(data, verify_ed25519_key)
+    if kf_res is not None:
+        return _report_hit(kf_res[0], kf_res[1])
+
+    # N12/N14/N17-N20/H28/N34: Ed25519 Implementation Bug Audit
+    impl_hit, impl_warns = adv.check_ed25519_impl_bugs(data, verify_ed25519_key)
+    if impl_warns:
+        print("  [ED25519 IMPL WARNINGS] " + " | ".join(impl_warns))
+    if impl_hit is not None:
+        return _report_hit(impl_hit[0], impl_hit[1])
+
+    # N25/N26/N27: Edwards Point Relations (R_j = -R_i, [2]R_i, [3]R_i, R_i + R_j)
+    pr_res = adv.check_point_relations_ed(data, verify_ed25519_key)
+    if pr_res is not None:
+        return _report_hit(pr_res[0], pr_res[1])
+
     flt_res = check_fault_or_small_diff_ed(data)
     if flt_res is not None:
         return _report_hit(flt_res[0], flt_res[1])
 
+    # H8: Double-Bit Fault (r_j = r_i +/- 2^b1 +/- 2^b2) via MitM + Batch Inversion
+    dbf_res = adv.check_double_bit_fault_ed(data, verify_ed25519_key)
+    if dbf_res is not None:
+        return _report_hit(dbf_res[0], dbf_res[1])
+
+    # N22: BSGS 20-bit Small Nonce & Small Adjacent Diff
+    bsgs_res = adv.check_small_nonce_bsgs_ed(data, verify_ed25519_key)
+    if bsgs_res is not None:
+        return _report_hit(bsgs_res[0], bsgs_res[1])
+
     lcg_res = check_linear_or_lcg_ed(data)
     if lcg_res is not None:
         return _report_hit(lcg_res[1], lcg_res[0], lcg_res[2])
+
+    # H6/N1/N2/N3/N4/N5/N6/N9/N42: Algebraic PRNGs (Cantor-Zassenhaus mod L)
+    alg_res = adv.check_algebraic_prng_ed(data, verify_ed25519_key)
+    if alg_res is not None:
+        return _report_hit(alg_res[0], alg_res[1])
+
+    # N38/N39: Fast O(n) Bitwise Entropy / Stuck Bits & Lag-1..8 Autocorrelation
+    stat_res = adv.check_bit_entropy_and_autocorr_ed(data)
+    if stat_res["anomaly"]:
+        msg_st = f"stuck_R={stat_res['stuck_bits_r']}, stuck_S={stat_res['stuck_bits_s']}, ac_Z={stat_res['max_ac_z']:.2f}(lag={stat_res['best_lag']})"
+        print(f"  [ED25519 STAT ALERT N38/N39] {msg_st}")
+        append_hit_log(suspects_log, csv_path, "ED25519_STAT_N38_N39", msg_st)
 
     # Step 2: Interdisciplinary Geo/Topo/Chaos (~60 ms)
     geo = ttc.run_interdisciplinary_scan(data["R_int_list"], data["S_list"], data["t_list"], data["u_list"])
@@ -1076,6 +1116,16 @@ def run_ed25519_audit(
                 ih = irls_huber_msb_ed(sl_t, sl_u, data, n_restarts=30)
                 if ih is not None:
                     return _report_hit(ih[0], f"ED25519_IRLS_HUBER_MSB_{ih[1]}b")
+                # H31 + N49: Mixed Multi-Key OMP Full GPU X-Ray Peeling (recovers all K<=4 keys!)
+                omp_pks = br.get("omp_peaks") or [(1, br["snr_h1"], br["d_approx"])]
+                mk_res = adv.solve_multi_key_omp_peeling_ed(
+                    sl_t, sl_u, data, omp_pks, _run_gpu_xray_batch_ed, n_peel_passes=12, C_div=1
+                )
+                if mk_res:
+                    first_a = mk_res[0][1]
+                    for pk_id, a_mk, n_m in mk_res:
+                        _report_hit(a_mk, f"ED25519_H31_N49_MULTI_KEY_OMP_PEAK{pk_id}", f"Matched sigs: {n_m}")
+                    return first_a
             elif v.startswith("MODULAR_"):
                 hc = int(v.split("LSB_C=")[1].split()[0]) if "LSB_C=" in v else (1000 if "1000" in v else 64)
                 res = solve_small_cdiv_ed(sl_t, sl_u, data, d_approx=br["d_approx"], hint_c=hc)

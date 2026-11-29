@@ -25,6 +25,7 @@ if SCRIPT_DIR not in sys.path:
 
 import ed25519_math as ed
 import ed25519_auto_audit as ea
+import ed25519_advanced_hypotheses as adv
 import toroidal_topo_chaos as ttc
 
 ED_L = ed.ED_L
@@ -54,41 +55,9 @@ def try_unlock_ed(data: Dict, known_r_pool: Dict[str, Tuple[int, str]]) -> Optio
 
 
 def cross_file_2pair_scan_ed(file_cache: Dict[str, Dict]) -> List[Tuple[str, int, str]]:
-    r_map: Dict[str, Dict[str, Tuple[int, int]]] = {}
-    for fp, data in file_cache.items():
-        for rh, s, h in zip(data["R_hex_list"], data["S_list"], data["h_list"]):
-            r_map.setdefault(rh, {})
-            if fp not in r_map[rh]:
-                r_map[rh][fp] = (s, h)
-
-    pair_cols: Dict[Tuple[str, str], List[Tuple[Tuple[int, int], Tuple[int, int]]]] = {}
-    for rh, by_f in r_map.items():
-        if len(by_f) < 2:
-            continue
-        fps = sorted(by_f.keys())
-        for i in range(len(fps)):
-            for j in range(i + 1, len(fps)):
-                pair_cols.setdefault((fps[i], fps[j]), []).append((by_f[fps[i]], by_f[fps[j]]))
-
-    solved: Dict[str, Tuple[int, str]] = {}
-    for (fa, fb), cols in pair_cols.items():
-        if len(cols) < 2:
-            continue
-        # r = S_a - h_a * a_A == S_b - h_b * a_B  =>  h_a * a_A - h_b * a_B = S_a - S_b
-        (sa1, ha1), (sb1, hb1) = cols[0]
-        (sa2, ha2), (sb2, hb2) = cols[1]
-        r1 = (sa1 - sb1) % ED_L
-        r2 = (sa2 - sb2) % ED_L
-        det = (ha1 * (-hb2) - (-hb1) * ha2) % ED_L
-        if det == 0:
-            continue
-        det_i = pow(det, -1, ED_L)
-        a_a = ((r1 * (-hb2) - (-hb1) * r2) * det_i) % ED_L
-        a_b = ((ha1 * r2 - r1 * ha2) * det_i) % ED_L
-        if ea.verify_ed25519_key(a_a, file_cache[fa], 4) and ea.verify_ed25519_key(a_b, file_cache[fb], 4):
-            solved.setdefault(fa, (a_a, f"CROSS_KEY_NONCE_REUSE (with {os.path.basename(fb)})"))
-            solved.setdefault(fb, (a_b, f"CROSS_KEY_NONCE_REUSE (with {os.path.basename(fa)})"))
-    return [(fp, a, m) for fp, (a, m) in solved.items()]
+    """H32 + N36: Generalized Cross-Key Nonce Reuse Graph (handles 2-key pairs & K-key cycles mod L)."""
+    rec = adv.check_cross_key_reuse_graph(file_cache, ea.verify_ed25519_key)
+    return [(fp, a, m) for fp, (a, m) in rec.items()]
 
 
 def save_state(path: str, state: Dict) -> None:
