@@ -1,0 +1,11 @@
+build/
+__pycache__/
+*.pyc
+*.pyo
+*.bin
+*.spec
+*_state.json
+*_hits.txt
+*_report.txt
+*_suspects.txt
+.DS_Store
