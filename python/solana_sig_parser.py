@@ -324,7 +324,7 @@ def fetch_address_sigs_rpc(
         try:
             tx_res = rpc_call(
                 rpc_url, "getTransaction",
-                [tx_sig, {"encoding": "base64", "maxSupportedTransactionVersion": 0}],
+                [tx_sig, {"encoding": "base64", "maxSupportedTransactionVersion": 1}],
                 max_retries=max_retries,
             )
             if tx_res and isinstance(tx_res.get("transaction"), list):
@@ -343,7 +343,7 @@ def fetch_slot_sigs_rpc(rpc_url: str, slot: int, verify: bool = False, max_retri
     """Fetch all transactions in a Solana block slot and extract every signer's (R, S, h)."""
     blk = rpc_call(
         rpc_url, "getBlock",
-        [slot, {"encoding": "base64", "transactionDetails": "full", "rewards": False, "maxSupportedTransactionVersion": 0}],
+        [slot, {"encoding": "base64", "transactionDetails": "full", "rewards": False, "maxSupportedTransactionVersion": 1}],
         max_retries=max_retries,
     )
     if not blk or not blk.get("transactions"):
