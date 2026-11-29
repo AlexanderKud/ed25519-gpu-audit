@@ -186,7 +186,9 @@ def extract_structural_features(
     f_lag1 = _corr_z(xs_u[:-1], xs_u[1:])
     f_lag2 = _corr_z(xs_u[:-2], xs_u[2:])
     ds = np.diff(xs_u)
-    f_lag1_ds = _corr_z(ds[:-1], ds[1:])
+    sd_ds = float(np.std(ds[:-1])) * float(np.std(ds[1:]))
+    r_ds = float(np.mean((ds[:-1] - np.mean(ds[:-1])) * (ds[1:] - np.mean(ds[1:])))) / sd_ds if sd_ds > 1e-12 else -0.5
+    f_lag1_ds = abs(r_ds + 0.5) * math.sqrt(float(len(ds) - 1))
 
     # 12-14. Circular Rayleigh Z on S (h=1, h=2) and adjacent differences dS
     ang = 2.0 * math.pi * xs_u
@@ -195,11 +197,12 @@ def extract_structural_features(
     ang_d = 2.0 * math.pi * ((np.diff(xs_u)) % 1.0)
     f_ray_ds = float(abs(np.sum(np.exp(1j * ang_d)))) / math.sqrt(float(max(1, len(ang_d))))
 
-    # 15. Entropy of least-significant byte (S & 0xFF)
-    lsb_arr = np.array([sv & 0xFF for sv in S], dtype=np.int32)
-    counts_b = np.bincount(lsb_arr, minlength=256)
-    probs_b = counts_b[counts_b > 0] / float(n)
-    f_lsb_ent = float(-np.sum(probs_b * np.log2(probs_b)))
+    # 15. Size-invariant Miller-Madow unbiased entropy of least-significant nibble (16 bins -> exact for any n >= 64)
+    lsb_arr = np.array([sv & 0x0F for sv in S], dtype=np.int32)
+    counts_b = np.bincount(lsb_arr, minlength=16)
+    nz_b = counts_b[counts_b > 0]
+    probs_b = nz_b / float(n)
+    f_lsb_ent = float(-np.sum(probs_b * np.log2(probs_b))) + (len(nz_b) - 1.0) / (2.0 * n * math.log(2.0))
 
     # 16. Max small-modulus chi2 z-score over {3, 5, 7, 16, 64}
     best_mod_z = 0.0
@@ -219,10 +222,11 @@ def extract_structural_features(
     bit_means = np.mean(all_bits, axis=0)
     f_bit_pop_z = float(np.max(np.abs(bit_means - 0.5))) * 2.0 * math.sqrt(float(m_b))
 
-    # 19. KS-stat on R_y / P (or r / N)
+    # 19. KS-stat on R_y / P (stratified across full file so r-sorted CSVs don't cause false positives)
     if R_int_list is not None and len(R_int_list) >= n:
         mask255 = (1 << 255) - 1 if r_modulus == ED_P else (1 << 256) - 1
-        xr = np.array([float((rv & mask255) % r_modulus) / float(r_modulus) for rv in R_int_list[:n]], dtype=np.float64)
+        r_idx = np.linspace(0, len(R_int_list) - 1, n, dtype=int) if len(R_int_list) > n else range(n)
+        xr = np.array([float((R_int_list[i] & mask255) % r_modulus) / float(r_modulus) for i in r_idx], dtype=np.float64)
         f_ks_ry = _ks_z(xr)
     else:
         f_ks_ry = 0.85
