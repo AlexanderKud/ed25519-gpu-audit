@@ -1205,6 +1205,26 @@ def run_ed25519_audit(
                         return _report_hit(res_c[0], f"ED25519_X63_COHERENT_MSB_{res_c[1]}b")
             append_hit_log(suspects_log, csv_path, "ED25519_GREY_ZONE_SUSPECT", f"h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}")
         elif n >= 220:
+            # X64: Cross-Window Coherent Bin-Stacking (RAW + Intra-Window DIFF across K=4..6 windows)
+            if n >= 320:
+                cw = adv.check_cross_window_bin_stacking_ed(data["t_list"], data["u_list"], _run_gpu_xray_batch_ed)
+                if cw["coherent"]:
+                    print(
+                        f"  [X64 CROSS-WINDOW COHERENT HIT!] mode={cw['mode']} | {cw['agree_count']}/{cw['n_windows']} windows agreed "
+                        f"| mean_SNR={cw['mean_snr']:.2f} | combined={cw['combined_snr']:.2f} -> escalating to BKZ!"
+                    )
+                    if cw["mode"] == "DIFF":
+                        dt_all = [(data["t_list"][i + 1] - data["t_list"][i]) % ED_L for i in range(n - 1)]
+                        du_all = [(data["u_list"][i + 1] - data["u_list"][i]) % ED_L for i in range(n - 1)]
+                        res_cw = solve_msb_bkz_ed(dt_all, du_all, data, d_approx=cw["d_approx"])
+                    else:
+                        res_cw = solve_msb_bkz_ed(data["t_list"], data["u_list"], data, d_approx=cw["d_approx"])
+                    if res_cw is not None:
+                        return _report_hit(res_cw[0], f"ED25519_X64_CROSS_WINDOW_{cw['mode']}_{res_cw[1]}b")
+                    append_hit_log(
+                        suspects_log, csv_path, f"ED25519_X64_CROSS_WINDOW_{cw['mode']}",
+                        f"agree={cw['agree_count']}/{cw['n_windows']}, mean_snr={cw['mean_snr']:.2f}, d_approx=0x{cw['d_approx']:064x}",
+                    )
             # N43 + N44: Sliding-Window Haar Wavelet + CUSUM Local RNG Burst Scanner
             burst = adv.scan_local_burst_and_changepoint_ed(data["t_list"], data["u_list"], _run_gpu_xray_batch_ed)
             if burst["burst_found"]:
