@@ -27,6 +27,7 @@ import ed25519_math as ed
 import ed25519_auto_audit as ea
 import ed25519_advanced_hypotheses as adv
 import ed25519_x100_solvers as x100
+import html_report as hrep
 import toroidal_topo_chaos as ttc
 
 ED_L = ed.ED_L
@@ -74,6 +75,7 @@ def main():
     ap.add_argument("--state", type=str, default="ed25519_pipeline_state.json")
     ap.add_argument("--hits", type=str, default="ed25519_pipeline_hits.txt")
     ap.add_argument("--report", type=str, default="ed25519_pipeline_report.txt")
+    ap.add_argument("--html", type=str, default="ed25519_pipeline_report.html", help="Standalone offline HTML dashboard output path")
     ap.add_argument("--thorough", action="store_true", help="Enable --lsb and --full-bits already in Echelon 2")
     ap.add_argument("--no-resume", action="store_true")
     args = ap.parse_args()
@@ -289,6 +291,9 @@ def main():
     txt = "\n".join(rep_lines) + "\n"
     with open(args.report, "w", encoding="utf-8") as rf:
         rf.write(txt)
+    if args.html:
+        hpath = hrep.generate_html_report(args.html, state, file_cache, elapsed_s=dt)
+        print(f"[HTML DASHBOARD] Saved self-contained report -> {hpath}")
     print("\n" + txt)
 
 

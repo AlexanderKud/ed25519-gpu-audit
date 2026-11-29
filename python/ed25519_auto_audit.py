@@ -1176,6 +1176,17 @@ def run_ed25519_audit(
                     if res is not None:
                         return _report_hit(res[0], f"ED25519_XRAY_NONCONVEX_H{h_mul}")
         elif br.get("suspect"):
+            # X63: Even/Odd Split-Half Spectral Cross-Coherence confirmation for grey-zone suspects!
+            if n >= 130:
+                x63 = adv.check_x63_even_odd_coherence_ed(data["t_list"], data["u_list"], _run_gpu_xray_batch_ed)
+                if x63["coherent"]:
+                    print(
+                        f"  [X63 EVEN/ODD COHERENT HIT!] even={x63['even_snr']:.2f}, odd={x63['odd_snr']:.2f}, "
+                        f"bin_diff={x63['bin_diff']:.1f}/2^23 -> escalating to BKZ!"
+                    )
+                    res_c = solve_msb_bkz_ed(data["t_list"], data["u_list"], data, d_approx=x63["d_approx"])
+                    if res_c is not None:
+                        return _report_hit(res_c[0], f"ED25519_X63_COHERENT_MSB_{res_c[1]}b")
             append_hit_log(suspects_log, csv_path, "ED25519_GREY_ZONE_SUSPECT", f"h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}")
         elif n >= 220:
             # N43 + N44: Sliding-Window Haar Wavelet + CUSUM Local RNG Burst Scanner

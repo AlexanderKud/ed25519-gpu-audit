@@ -1645,3 +1645,56 @@ def check_breitner_heninger_fast_lll_ed(
                 if hit is not None:
                     return hit, f"X59_HKZ_EXACT_SVP_MSB_{bits}b(m={m_use}, {mode})"
     return None
+
+
+# ==============================================================================
+# 12. X63 (Even/Odd Split-Half Spectral Cross-Coherence)
+# ==============================================================================
+
+def check_x63_even_odd_coherence_ed(
+    t_list: List[int],
+    u_list: List[int],
+    xray_batch_fn: Callable,
+    bin_tol: int = 128,
+) -> Dict:
+    """
+    X63: Even/Odd Split-Half Spectral Cross-Coherence for Grey-Zone Confirmation!
+    Splits signatures into independent even [0::2] and odd [1::2] halves and runs ONE batched
+    `--multi` GPU X-Ray call. If both halves peak at the SAME bin (within +/- bin_tol out of 2^23,
+    random coincidence probability = 2*bin_tol / 2^23 ~= 3e-5!), confirms a TRUE key leak
+    even when single-pass SNR sits in the grey zone (4.2..5.4)!
+    """
+    n = len(t_list)
+    out = {
+        "coherent": False,
+        "even_snr": 0.0,
+        "odd_snr": 0.0,
+        "bin_diff": 1 << 23,
+        "d_approx": 0,
+    }
+    if n < 130:
+        return out
+    te, ue = t_list[0::2], u_list[0::2]
+    to, uo = t_list[1::2], u_list[1::2]
+    m_half = min(110, len(te), len(to))
+    res = xray_batch_fn([
+        ("X63_EVEN", te, ue, 32, 1, 20, 1, m_half),
+        ("X63_ODD", to, uo, 32, 1, 20, 1, m_half),
+    ])
+    re_r, ro_r = res.get("X63_EVEN", {}), res.get("X63_ODD", {})
+    se = max(re_r.get("h_snrs", {}).get(1, 0.0), re_r.get("dmf_snr", 0.0))
+    so = max(ro_r.get("h_snrs", {}).get(1, 0.0), ro_r.get("dmf_snr", 0.0))
+    be = re_r.get("sub_bins", {}).get(1, 0.0)
+    bo = ro_r.get("sub_bins", {}).get(1, 0.0)
+    fft_n = float(1 << 23)
+    diff = abs(be - bo)
+    diff = min(diff, fft_n - diff)
+    out["even_snr"] = se
+    out["odd_snr"] = so
+    out["bin_diff"] = diff
+    if se >= 4.0 and so >= 4.0 and diff <= float(bin_tol):
+        out["coherent"] = True
+        # Circular mean of the two sub-bins
+        avg_b = (be + bo) * 0.5 if abs(be - bo) < fft_n * 0.5 else (((be + bo + fft_n) * 0.5) % fft_n)
+        out["d_approx"] = int(round((avg_b / fft_n) * float(ED_L))) % ED_L
+    return out
