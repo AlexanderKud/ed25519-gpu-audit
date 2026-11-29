@@ -816,7 +816,8 @@ def check_x100_info_theory_audit_ed(data: Dict) -> Dict:
         tot_tr = 0
         prev_nib = -1
         for sv in S[:256]:
-            for by in sv.to_bytes(32, "little"):
+            # Use only the lower 31 bytes (bits 0..247); byte 31's high nibble is always 0 since S < L < 2^253!
+            for by in sv.to_bytes(32, "little")[:31]:
                 n_lo = by & 0x0F
                 n_hi = by >> 4
                 if prev_nib >= 0:
