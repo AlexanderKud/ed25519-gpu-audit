@@ -46,4 +46,10 @@ python3 python/ed25519_auto_audit.py data.csv --all-scans --out hits.txt
 
 # Fire-and-Forget Resumable Cross-File Pipeline (with --thorough):
 python3 python/auto_pipeline.py /path/to/folder --thorough --hits hits.txt --report report.txt
+
+# Solana Transaction Signature Parser (Legacy & Versioned v0 -> (R, S, h) CSV):
+python3 python/solana_sig_parser.py --self-test
+python3 python/solana_sig_parser.py --file raw_txs.txt --out-dir ./sol_sigs --verify
+python3 python/solana_sig_parser.py --rpc https://api.mainnet-beta.solana.com --address <BASE58_PUBKEY> --limit 200 --out addr.csv --verify
+python3 python/solana_sig_parser.py --rpc https://api.mainnet-beta.solana.com --slot 300000000 --out-dir ./slot_sigs
 ```
