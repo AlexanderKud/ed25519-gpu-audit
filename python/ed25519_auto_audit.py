@@ -1088,10 +1088,12 @@ def run_ed25519_audit(
     if leg_res["anomaly"]:
         print(f"  [Y46 MONTGOMERY TWIST ALERT] twist_points={leg_res['twist_cnt']}/{leg_res['checked']}")
     sp_res = res_comp.check_advanced_spectral_stats_ed(data, slots=data.get("slot_list"))
-    if sp_res["anomaly"]:
-        msg_sp = " | ".join(sp_res["flags"])
-        print(f"  [ED25519 SPECTRAL ALERT X61/X69/X74/Y67] {msg_sp}")
-        append_hit_log(suspects_log, csv_path, "ED25519_SPECTRAL_STATS", msg_sp)
+    dyn_res = res_comp.check_final_dynamics_and_cepstrum_ed(data, slots=data.get("slot_list"))
+    all_sp_flags = sp_res["flags"] + dyn_res["flags"]
+    if all_sp_flags:
+        msg_sp = " | ".join(all_sp_flags)
+        print(f"  [ED25519 SPECTRAL/DYN ALERT] {msg_sp}")
+        append_hit_log(suspects_log, csv_path, "ED25519_SPECTRAL_DYN_STATS", msg_sp)
 
     # Breitner-Heninger (2019) Fast LLL + Albrecht-Heninger (2021) BDD-with-Predicate Pre-Filter (4..24 sigs, <15 ms!)
     bh_res = adv.check_breitner_heninger_fast_lll_ed(data, verify_ed25519_key)

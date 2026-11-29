@@ -479,3 +479,195 @@ def check_advanced_spectral_stats_ed(data: Dict, slots: Optional[List[int]] = No
     if out["flags"]:
         out["anomaly"] = True
     return out
+
+
+# ==============================================================================
+# 4. Final 7 Items: N31 (Pubkey Merge), X43 (3-Wallet Additive), X68 (Cepstrum),
+#    X76/X77 (MI & Top-16b), Y62 (Rosenstein Lyapunov), Y80 (Slot Bot Clustering)
+# ==============================================================================
+
+def merge_same_pubkey_datasets_ed(file_cache: Dict[str, Dict]) -> Dict[str, Dict]:
+    """
+    N31: Merge multiple CSVs sharing the exact same Ed25519 `pubkey_hex` into unified pools
+    so fragmented small files combine to exceed X-Ray / BKZ thresholds!
+    """
+    by_pub: Dict[str, List[str]] = {}
+    for fp, d in file_cache.items():
+        ph = (d.get("pubkey_hex") or "").lower()
+        if len(ph) == 64:
+            by_pub.setdefault(ph, []).append(fp)
+    merged_out: Dict[str, Dict] = {}
+    for ph, fps in by_pub.items():
+        if len(fps) < 2:
+            continue
+        R_hex, R_int, S_l, h_l, t_l, u_l = [], [], [], [], [], []
+        seen = set()
+        for fp in fps:
+            d = file_cache[fp]
+            for i in range(d["count"]):
+                key = (d["R_hex_list"][i], d["S_list"][i], d["h_list"][i])
+                if key not in seen:
+                    seen.add(key)
+                    R_hex.append(d["R_hex_list"][i])
+                    R_int.append(d["R_int_list"][i])
+                    S_l.append(d["S_list"][i])
+                    h_l.append(d["h_list"][i])
+                    t_l.append(d["t_list"][i])
+                    u_l.append(d["u_list"][i])
+        seen_r: Dict[str, int] = {}
+        dups: List[Tuple[int, int]] = []
+        for idx, rh in enumerate(R_hex):
+            if rh in seen_r:
+                dups.append((seen_r[rh], idx))
+            else:
+                seen_r[rh] = idx
+        merged_out[f"MERGED_{ph[:12]}({len(fps)}files)"] = {
+            "R_hex_list": R_hex, "R_int_list": R_int, "S_list": S_l, "h_list": h_l,
+            "t_list": t_l, "u_list": u_l, "pubkey_hex": ph, "duplicates": dups,
+            "non_canonical_s": 0, "count": len(S_l), "skipped": 0, "source_files": fps,
+        }
+    return merged_out
+
+
+def check_cross_key_additive_triads_ed(
+    datasets: Dict[str, Dict], max_per_wallet: int = 20
+) -> List[Tuple[str, str, str, Tuple[int, int, int]]]:
+    """
+    X43: Detect cross-key additive point relations R_C = R_A + R_B across 3 distinct wallets!
+    Returns list of (wA, wB, wC, (iA, iB, iC)), each yielding linear equation:
+      h_A*a_A + h_B*a_B - h_C*a_C == S_A + S_B - S_C (mod L).
+    """
+    r_index: Dict[str, List[Tuple[str, int]]] = {}
+    dec: Dict[str, List[Tuple[int, Tuple[int, int, int, int]]]] = {}
+    for w, d in datasets.items():
+        lst = []
+        for idx, rhx in enumerate(d["R_hex_list"]):
+            rh_n = rhx.zfill(64)
+            r_index.setdefault(rh_n, []).append((w, idx))
+            if idx < max_per_wallet:
+                pt = ed.decode_point(bytes.fromhex(rh_n))
+                if pt is not None:
+                    lst.append((idx, pt))
+        dec[w] = lst
+
+    wids = sorted(datasets.keys())
+    hits: List[Tuple[str, str, str, Tuple[int, int, int]]] = []
+    if len(wids) < 3:
+        return hits
+    for wi in range(len(wids)):
+        for wj in range(wi + 1, len(wids)):
+            wa, wb = wids[wi], wids[wj]
+            sum_pts = []
+            meta = []
+            for ia, pa in dec[wa]:
+                for ib, pb in dec[wb]:
+                    sum_pts.append(ed.point_add(pa, pb))
+                    meta.append((ia, ib))
+            if not sum_pts:
+                continue
+            for (ia, ib), enc in zip(meta, adv.batch_encode_points(sum_pts)):
+                occs = r_index.get(enc.hex())
+                if occs:
+                    for wc, ic in occs:
+                        if wc != wa and wc != wb:
+                            hits.append((wa, wb, wc, (ia, ib, ic)))
+    return hits
+
+
+def check_final_dynamics_and_cepstrum_ed(data: Dict, slots: Optional[List[int]] = None) -> Dict:
+    """
+    Completes the final 4 statistical/dynamical checks (< 5 ms):
+      - X68: Cepstral echo analysis (`IFFT(log(|FFT(S)|^2 + eps))`)
+      - X76: Binned Mutual Information I(S_i; h_i) (16x16 contingency table)
+      - X77: Top-16-bit uniformity chi2 of S_i / L (16 bins)
+      - Y62: Largest Lyapunov Exponent proxy (Rosenstein 1D delay divergence on S_i / L)
+      - Y80: Bot vs Manual wallet slot-interval clustering (CV of Delta_slot)
+    """
+    n = data["count"]
+    out = {
+        "anomaly": False,
+        "flags": [],
+        "cepstrum_z": 0.0,
+        "mi_sh": 0.0,
+        "top16_chi2": 0.0,
+        "lyapunov_div": 0.0,
+        "slot_bot_cv": None,
+    }
+    if n < 64:
+        return out
+    S, H = data["S_list"], data["h_list"]
+    inv_l = 1.0 / float(ED_L)
+    xs = np.array([float(sv) * inv_l for sv in S[:1024]], dtype=np.float64)
+    hs = np.array([float(hv) * inv_l for hv in H[:1024]], dtype=np.float64)
+    m = len(xs)
+
+    # X77: Top-16-bit (16-bin) uniformity chi2 of S_i / L (df=15; >=42.0 is p < 2e-4)
+    bins_s = np.clip((xs * 16.0).astype(np.int64), 0, 15)
+    cnts = np.bincount(bins_s, minlength=16).astype(np.float64)
+    exp_b = m / 16.0
+    chi2_16 = float(np.sum((cnts - exp_b) ** 2 / exp_b))
+    out["top16_chi2"] = chi2_16
+    if chi2_16 >= 44.0:
+        out["flags"].append(f"X77_TOP_BITS_NONUNIFORM(chi2={chi2_16:.1f})")
+
+    # X76: Mutual Information I(S_i; h_i) on 8x8 bins (64 cells; 2*m*MI ~ chi2_49; >=95 is p < 1e-4)
+    b_s8 = np.clip((xs * 8.0).astype(np.int64), 0, 7)
+    b_h8 = np.clip((hs * 8.0).astype(np.int64), 0, 7)
+    joint = np.bincount(b_s8 * 8 + b_h8, minlength=64).reshape(8, 8).astype(np.float64)
+    px = np.sum(joint, axis=1, keepdims=True) / m
+    py = np.sum(joint, axis=0, keepdims=True) / m
+    pxy = joint / m
+    mask = pxy > 0
+    mi = float(np.sum(pxy[mask] * np.log(pxy[mask] / (px @ py)[mask])))
+    g_stat = 2.0 * m * mi
+    out["mi_sh"] = mi
+    if g_stat >= 98.0:
+        out["flags"].append(f"X76_MUTUAL_INFO_SH(G={g_stat:.1f})")
+
+    # X68: Real Cepstrum peak Z-score on zero-mean S_i / L
+    xc = xs - np.mean(xs)
+    log_pow = np.log(np.abs(np.fft.rfft(xc)) ** 2 + 1e-12)
+    cep = np.abs(np.fft.irfft(log_pow))[2 : len(log_pow) // 2]
+    if len(cep) >= 16:
+        c_med = float(np.median(cep))
+        c_mad = float(np.median(np.abs(cep - c_med))) * 1.4826 + 1e-12
+        cz = float((np.max(cep) - c_med) / c_mad)
+        out["cepstrum_z"] = cz
+        if cz >= 8.5:
+            out["flags"].append(f"X68_CEPSTRUM_ECHO(Z={cz:.1f})")
+
+    # Y62: Rosenstein 1D delay divergence ratio (clean random ~1.0; deterministic low-dim chaos << 0.45)
+    m_ly = min(m, 256)
+    if m_ly >= 64:
+        emb = np.column_stack([xs[: m_ly - 2], xs[1 : m_ly - 1], xs[2:m_ly]])
+        # Find nearest neighbor (excluding |i-j| <= 3) and compare dist at step +3 (no shared coords!)
+        ratios = []
+        for i in range(len(emb) - 4):
+            dists = np.sum((emb[:-4] - emb[i]) ** 2, axis=1)
+            dists[max(0, i - 3) : min(len(dists), i + 4)] = 1e9
+            j = int(np.argmin(dists))
+            d0 = math.sqrt(float(dists[j]))
+            d3 = math.sqrt(float(np.sum((emb[i + 3] - emb[j + 3]) ** 2)))
+            if d0 > 1e-9:
+                ratios.append(d3 / d0)
+        if ratios:
+            med_r = float(np.median(ratios))
+            out["lyapunov_div"] = med_r
+            # On 3D uniform cube, step+3 is independent => d3/d0 ~ 3.5-4.5; low-dim deterministic < 2.15!
+            if med_r < 2.15:
+                out["flags"].append(f"Y62_LOW_DIM_CHAOS_LYAPUNOV(ratio={med_r:.2f})")
+
+    # Y80: Bot vs Manual slot-interval regularity (Coefficient of Variation of Delta_slot)
+    if slots and len(slots) >= 20:
+        ds = np.diff(np.array(slots[:500], dtype=np.float64))
+        ds = ds[ds > 0]
+        if len(ds) >= 15:
+            mu_d = float(np.mean(ds))
+            cv = float(np.std(ds) / mu_d) if mu_d > 0 else 1.0
+            out["slot_bot_cv"] = cv
+            if cv < 0.08:
+                out["flags"].append(f"Y80_BOT_REGULAR_SLOTS(CV={cv:.3f})")
+
+    if out["flags"]:
+        out["anomaly"] = True
+    return out

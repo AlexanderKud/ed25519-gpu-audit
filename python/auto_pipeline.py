@@ -158,9 +158,13 @@ def main():
                 state["knowledge"]["full_bits"] = True
         save_state(args.state, state)
 
-    # Echelon 0: Cross-file nonce relation graph (H32/N29/N30/N36), cross-key faults (X41/X42) & related pubkeys (X45-X47)
+    # Echelon 0: N31 pubkey merge, X45-X47 related pubkeys, H32/N29/N30/N36 reuse graph, X41/X42 cross-key faults & X43 triads
+    for mk, md in res_comp.merge_same_pubkey_datasets_ed(file_cache).items():
+        print(f"  [E0 N31 MERGED PUBKEY] {mk} -> {md['count']} combined sigs from {len(md['source_files'])} files")
     for w1, w2, kind in x100.find_related_pubkeys_ed(file_cache):
         print(f"  [E0 RELATED PUBKEYS] {os.path.basename(w1)} <-> {os.path.basename(w2)} | {kind}")
+    for wa, wb, wc, idxs in res_comp.check_cross_key_additive_triads_ed(file_cache):
+        print(f"  [E0 X43 CROSS-KEY TRIAD] R_{os.path.basename(wc)}[{idxs[2]}] = R_{os.path.basename(wa)}[{idxs[0]}] + R_{os.path.basename(wb)}[{idxs[1]}]")
     for fp, a_k, m_s in cross_file_2pair_scan_ed(file_cache):
         record_hit(fp, a_k, m_s)
     for fp, (a_k, m_s) in res_comp.check_cross_key_fault_graph_ed(file_cache, ea.verify_ed25519_key).items():
