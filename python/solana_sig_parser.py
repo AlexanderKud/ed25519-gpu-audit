@@ -199,10 +199,11 @@ def rpc_call(
             last_err = e
             if e.code in (429, 502, 503, 504) and attempt < max_retries:
                 ra = e.headers.get("Retry-After") if e.headers else None
+                exp_wait = base_backoff * (2.0 ** attempt)
                 try:
-                    wait_s = float(ra) if ra else (base_backoff * (2.0 ** attempt))
+                    wait_s = max(float(ra), exp_wait) if ra else exp_wait
                 except ValueError:
-                    wait_s = base_backoff * (2.0 ** attempt)
+                    wait_s = exp_wait
                 wait_s = max(0.5, min(60.0, wait_s))
                 print(f"  [HTTP {e.code}] {method} retry {attempt + 1}/{max_retries} in {wait_s:.1f}s...")
                 time.sleep(wait_s)
@@ -338,13 +339,12 @@ def rpc_batch_call(
                 return results
             break
         except urllib.error.HTTPError as e:
-            if e.code in (429, 502, 503, 504) and attempt < max_retries:
-                ra = e.headers.get("Retry-After") if e.headers else None
-                try:
-                    wait_s = float(ra) if ra else (base_backoff * (2.0 ** attempt))
-                except ValueError:
-                    wait_s = base_backoff * (2.0 ** attempt)
-                wait_s = max(0.5, min(60.0, wait_s))
+            if e.code == 429:
+                # Helius Free / public RPCs reject batches > RPS limit -> immediately fall back to single calls!
+                print(f"  [BATCH HTTP 429] Batch exceeds RPC rate limit -> falling back to single calls...")
+                break
+            if e.code in (502, 503, 504) and attempt < max_retries:
+                wait_s = max(0.5, min(60.0, base_backoff * (2.0 ** attempt)))
                 print(f"  [BATCH HTTP {e.code}] retry {attempt + 1}/{max_retries} in {wait_s:.1f}s...")
                 time.sleep(wait_s)
                 continue
@@ -572,9 +572,9 @@ def main():
     ap.add_argument("--address", type=str, default="", help="Base58 Solana signer pubkey to fetch/filter")
     ap.add_argument("--slot", type=int, default=-1, help="Solana block slot number to parse via getBlock")
     ap.add_argument("--limit", type=int, default=0, help="Max transactions to fetch for --address (0 = ALL history in chunks)")
-    ap.add_argument("--chunk-size", type=int, default=100, help="Transactions per saved chunk (default: 100)")
-    ap.add_argument("--batch-size", type=int, default=20, help="getTransaction calls per JSON-RPC HTTP batch (default: 20)")
-    ap.add_argument("--delay", type=float, default=0.15, help="Delay between RPC batches in seconds (default: 0.15)")
+    ap.add_argument("--chunk-size", type=int, default=50, help="Transactions per saved chunk (default: 50)")
+    ap.add_argument("--batch-size", type=int, default=1, help="getTransaction calls per JSON-RPC HTTP batch (default: 1 for Helius Free / public RPC)")
+    ap.add_argument("--delay", type=float, default=0.12, help="Delay between RPC requests in seconds (default: 0.12 ~8 req/s)")
     ap.add_argument("--retries", type=int, default=6, help="Max retries with exponential backoff on HTTP 429/5xx (default: 6)")
     ap.add_argument("--no-resume", action="store_true", help="Ignore existing .cursor.json and start from newest tx")
     ap.add_argument("--out", type=str, default="", help="Output single CSV path (R,S,h)")
