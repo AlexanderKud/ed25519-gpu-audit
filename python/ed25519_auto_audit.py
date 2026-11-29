@@ -131,21 +131,27 @@ def _get_fault_delta_table() -> Dict[bytes, Tuple[int, str]]:
 
 def check_low_order_and_torsion_ed(data: Dict) -> Tuple[Optional[int], Dict]:
     """
-    Ed25519-exclusive Cofactor-8 / Torsion & Non-Canonical S >= L Auditor:
+    Ed25519-exclusive Cofactor-8 / Torsion, Non-Canonical S >= L & Non-Canonical R (ZIP-215) Auditor:
       - If ANY signature has low-order R in E[8] ([8]R == ID => r == 0 mod L),
         instantly recovers private key a = S * h^-1 mod L from THAT 1 SINGLE SIGNATURE!
-      - Also reports non-canonical S >= L (malleability) and cofactor-8 torsion contamination.
+      - Also reports non-canonical S >= L (malleability), non-canonical R (y >= p = 2^255-19),
+        and cofactor-8 torsion contamination.
     """
     n = data["count"]
     check_n = min(n, 64)
     torsion_cnt = 0
     invalid_r_cnt = 0
+    non_canonical_r_cnt = 0
     for i in range(check_n):
         try:
             rb = bytes.fromhex(data["R_hex_list"][i].zfill(64))
         except Exception:
             invalid_r_cnt += 1
             continue
+        if len(rb) == 32:
+            y_raw = int.from_bytes(rb, "little") & ((1 << 255) - 1)
+            if y_raw >= ed.ED_P:
+                non_canonical_r_cnt += 1
         pt = ed.decode_point(rb)
         if pt is None:
             invalid_r_cnt += 1
@@ -157,7 +163,12 @@ def check_low_order_and_torsion_ed(data: Dict) -> Tuple[Optional[int], Dict]:
             if h_i != 0:
                 a_cand = (s_i * pow(h_i, -1, ED_L)) % ED_L
                 if verify_ed25519_key(a_cand, data, 4):
-                    return a_cand, {"low_order_r": True, "torsion_cnt": torsion_cnt + 1, "non_canonical_s": data.get("non_canonical_s", 0)}
+                    return a_cand, {
+                        "low_order_r": True,
+                        "torsion_cnt": torsion_cnt + 1,
+                        "non_canonical_s": data.get("non_canonical_s", 0),
+                        "non_canonical_r": non_canonical_r_cnt,
+                    }
         if has_t8:
             torsion_cnt += 1
     info = {
@@ -165,6 +176,7 @@ def check_low_order_and_torsion_ed(data: Dict) -> Tuple[Optional[int], Dict]:
         "torsion_cnt": torsion_cnt,
         "invalid_r_cnt": invalid_r_cnt,
         "non_canonical_s": data.get("non_canonical_s", 0),
+        "non_canonical_r": non_canonical_r_cnt,
     }
     return None, info
 
@@ -838,41 +850,70 @@ def iterative_xray_peel_ed(
 
 
 def solve_msb_bkz_ed(t_list: List[int], u_list: List[int], data: Dict, d_approx: int = 0) -> Optional[Tuple[int, int]]:
-    """Closed-loop shifted BKZ-24 solver for Ed25519 MSB leaks (with iterative X-Ray bit peeling)."""
+    """
+    Closed-loop shifted BKZ-24 solver for Ed25519 MSB leaks.
+      - When d_approx > 0: uses iterative 2^23 GPU X-Ray bit peeling (+20b/pass).
+      - When d_approx == 0 (direct small-sample mode): first embeds RFC 8032 clamped-scalar
+        structure a = 3*2^253 + 8*delta (|delta| <= 2^250, exact 1-bit entropy reduction
+        relative to 252-bit L), with automatic fallback to unclamped a mod L (BIP32-Ed25519).
+    """
     n = len(t_list)
     use_n = min(n, 90)
     sub_t, sub_u = t_list[:use_n], u_list[:use_n]
     known_bits = 20 if d_approx > 0 else 0
     if d_approx > 0 and n >= 100:
         d_approx, known_bits = iterative_xray_peel_ed(t_list, u_list, d_approx, n_extra_passes=2, C_div=1)
-    rem_bits = max(128.0, 252.0 - known_bits + 2.0)
-    W_d = (1 << max(1, known_bits - 2)) if known_bits > 0 else 1
 
-    for bits in (16, 12, 8, 6, 5):
-        B_bound = ED_L >> bits
-        center = B_bound // 2
-        S_e = max(16, int(ED_L // max(1, B_bound)))
-        m_use = min(use_n, max(20, int(math.ceil(rem_bits / bits)) + 10))
-        dim = m_use + 2
-        M = IntegerMatrix(dim, dim)
-        for i in range(m_use):
-            u_sh = (sub_u[i] + sub_t[i] * d_approx) % ED_L
-            M[i, i] = ED_L * S_e
-            M[m_use, i] = sub_t[i] * S_e
-            M[m_use + 1, i] = ((u_sh - center) % ED_L) * S_e
-        M[m_use, m_use] = W_d
-        W_t = ED_L // 2
-        M[m_use + 1, m_use + 1] = W_t
-        LLL.reduction(M)
-        BKZ.reduction(M, BKZ.Param(block_size=24, max_loops=2, float_type="ld"))
-        for row in M:
-            w = int(row[m_use + 1])
-            if abs(w) == W_t:
-                sgn = 1 if w > 0 else -1
-                d_delta = sgn * (int(row[m_use]) // W_d)
-                a_cand = (d_approx + d_delta) % ED_L
-                if verify_ed25519_key(a_cand, data, 4):
-                    return a_cand, bits
+    # Modes: when d_approx == 0, try clamped 251-bit parameterization first, then unclamped 252-bit
+    modes = ["clamped", "unclamped"] if d_approx == 0 else ["shifted"]
+    CLAMP_CENTER = (1 << 254) + (1 << 253)  # 3 * 2^253
+
+    for mode in modes:
+        if mode == "clamped":
+            rem_bits = 251.0
+            W_d = 2  # |delta| <= 2^250 => |delta * W_d| <= 2^251 ~= L/2
+        elif mode == "unclamped":
+            rem_bits = 252.0
+            W_d = 1
+        else:
+            rem_bits = max(128.0, 252.0 - known_bits + 2.0)
+            W_d = (1 << max(1, known_bits - 2)) if known_bits > 0 else 1
+
+        for bits in (16, 12, 8, 6, 5):
+            B_bound = ED_L >> bits
+            center = B_bound // 2
+            S_e = max(16, int(ED_L // max(1, B_bound)))
+            m_use = min(use_n, max(18, int(math.ceil(rem_bits / bits)) + 8))
+            if m_use < 15:
+                continue
+            dim = m_use + 2
+            M = IntegerMatrix(dim, dim)
+            for i in range(m_use):
+                if mode == "clamped":
+                    t_eff = (8 * sub_t[i]) % ED_L
+                    u_sh = (sub_u[i] + sub_t[i] * CLAMP_CENTER) % ED_L
+                else:
+                    t_eff = sub_t[i]
+                    u_sh = (sub_u[i] + sub_t[i] * d_approx) % ED_L
+                M[i, i] = ED_L * S_e
+                M[m_use, i] = t_eff * S_e
+                M[m_use + 1, i] = ((u_sh - center) % ED_L) * S_e
+            M[m_use, m_use] = W_d
+            W_t = ED_L // 2
+            M[m_use + 1, m_use + 1] = W_t
+            LLL.reduction(M)
+            BKZ.reduction(M, BKZ.Param(block_size=24, max_loops=2, float_type="ld"))
+            for row in M:
+                w = int(row[m_use + 1])
+                if abs(w) == W_t:
+                    sgn = 1 if w > 0 else -1
+                    d_delta = sgn * (int(row[m_use]) // W_d)
+                    if mode == "clamped":
+                        a_cand = (CLAMP_CENTER + 8 * d_delta) % ED_L
+                    else:
+                        a_cand = (d_approx + d_delta) % ED_L
+                    if verify_ed25519_key(a_cand, data, 4):
+                        return a_cand, bits
     return None
 
 
@@ -971,8 +1012,11 @@ def run_ed25519_audit(
     a_low8, tor_info = check_low_order_and_torsion_ed(data)
     if a_low8 is not None:
         return _report_hit(a_low8, "ED25519_LOW_ORDER_R_E8_1SIG")
-    if tor_info["torsion_cnt"] > 0 or tor_info["non_canonical_s"] > 0:
-        print(f"  [ED25519 STRUCTURAL WARNING] torsion8_R={tor_info['torsion_cnt']}, non_canonical_S={tor_info['non_canonical_s']}")
+    if tor_info["torsion_cnt"] > 0 or tor_info["non_canonical_s"] > 0 or tor_info.get("non_canonical_r", 0) > 0:
+        print(
+            f"  [ED25519 STRUCTURAL WARNING] torsion8_R={tor_info['torsion_cnt']}, "
+            f"non_canonical_S={tor_info['non_canonical_s']}, non_canonical_R={tor_info.get('non_canonical_r', 0)}"
+        )
 
     a_nr = check_nonce_reuse_ed(data)
     if a_nr is not None:
@@ -1062,6 +1106,13 @@ def run_ed25519_audit(
                         return _report_hit(res[0], f"ED25519_XRAY_NONCONVEX_H{h_mul}")
         elif br.get("suspect"):
             append_hit_log(suspects_log, csv_path, "ED25519_GREY_ZONE_SUSPECT", f"h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}")
+    elif 15 <= n < 60:
+        # Small-sample fallback: direct RFC 8032 clamped-scalar BKZ-24 (251-bit target, +1b gain over mod L)
+        t_sm = time.perf_counter()
+        res = solve_msb_bkz_ed(data["t_list"], data["u_list"], data, d_approx=0)
+        if res is not None:
+            return _report_hit(res[0], f"ED25519_CLAMPED_DIRECT_BKZ_MSB_{res[1]}b")
+        print(f"[3/3] Small-sample Clamped Direct BKZ-24 ({n} sigs, {time.perf_counter()-t_sm:.2f}s): clean.")
     print("[RESULT] Signatures appear clean.")
     return None
 
@@ -1070,7 +1121,7 @@ def run_self_test():
     import csv
     print("=== ED25519 ZERO-KNOWLEDGE SELF-TEST SUITE (RFC 8032 CLAMPED KEYS) ===")
 
-    def _gen_csv(mode: str) -> Tuple[str, int]:
+    def _gen_csv(mode: str, n_sigs: int = 150) -> Tuple[str, int]:
         a_true = ed.clamp_scalar(secrets.randbits(256))
         a_mod = a_true % ED_L
         A_bytes = ed.encode_point(ed.point_mul(a_mod, ed.ED_B))
@@ -1078,13 +1129,15 @@ def run_self_test():
         w = csv.writer(tf)
         w.writerow(["R", "S", "h"])
         r_reuse = secrets.randbelow(ED_L - 1) + 1
-        for i in range(150):
+        for i in range(n_sigs):
             if mode == "clean":
                 r_k = secrets.randbelow(ED_L - 1) + 1
             elif mode == "reuse":
                 r_k = r_reuse if i in (10, 77) else (secrets.randbelow(ED_L - 1) + 1)
             elif mode == "msb6":
                 r_k = secrets.randbelow((ED_L >> 6) - 1) + 1
+            elif mode == "msb8_small":
+                r_k = secrets.randbelow((ED_L >> 8) - 1) + 1
             elif mode == "split33":
                 r_k = (secrets.randbelow((ED_L >> 6) - 1) + 1) * 8 + 5
             elif mode == "lsb5":
@@ -1098,14 +1151,15 @@ def run_self_test():
         return tf.name, a_true
 
     cases = [
-        ("CLEAN_CONTROL",  "clean",   dict(deep_dual=True)),
-        ("NONCE_REUSE",    "reuse",   dict(deep_dual=False)),
-        ("MSB_6BIT",       "msb6",    dict(deep_dual=True)),
-        ("SPLIT_3MSB_3LSB","split33", dict(deep_dual=True, lsb_scan=True)),
-        ("PURE_5LSB_C32",  "lsb5",    dict(deep_dual=True, ultra_xray=True, lsb_scan=True)),
+        ("CLEAN_CONTROL",           "clean",      150, dict(deep_dual=True)),
+        ("NONCE_REUSE",             "reuse",      150, dict(deep_dual=False)),
+        ("SMALL_CLAMPED_MSB8_38",   "msb8_small",  38, dict(deep_dual=True)),
+        ("MSB_6BIT",                "msb6",       150, dict(deep_dual=True)),
+        ("SPLIT_3MSB_3LSB",         "split33",    150, dict(deep_dual=True, lsb_scan=True)),
+        ("PURE_5LSB_C32",           "lsb5",       150, dict(deep_dual=True, ultra_xray=True, lsb_scan=True)),
     ]
-    for label, mode, kw in cases:
-        path, a_true = _gen_csv(mode)
+    for label, mode, n_sigs, kw in cases:
+        path, a_true = _gen_csv(mode, n_sigs=n_sigs)
         try:
             a_rec = run_ed25519_audit(path, out_log="", suspects_log="", **kw)
             if mode == "clean":
@@ -1119,7 +1173,7 @@ def run_self_test():
         finally:
             if os.path.exists(path):
                 os.remove(path)
-    print("\nALL 5 ED25519 ZERO-KNOWLEDGE SELF-TESTS PASSED 100%!")
+    print("\nALL 6 ED25519 ZERO-KNOWLEDGE SELF-TESTS PASSED 100%!")
 
 
 def main():
