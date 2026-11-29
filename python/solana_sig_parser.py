@@ -223,19 +223,31 @@ def rpc_call(
 
 
 def write_grouped_csvs(
-    records: List[Dict], out_file: str = "", out_dir: str = "", filter_pubkey: str = ""
+    records: List[Dict],
+    out_file: str = "",
+    out_dir: str = "",
+    filter_pubkey: str = "",
+    with_slot: bool = False,
 ) -> Tuple[int, int]:
-    """Write extracted (R, S, h) rows to a single CSV or grouped per-signer CSVs in out_dir."""
+    """Write extracted (R, S, h[, slot]) rows to a single CSV or grouped per-signer CSVs in out_dir."""
     if filter_pubkey:
         records = [r for r in records if r["pubkey_b58"] == filter_pubkey or r["pubkey_hex"] == filter_pubkey.lower()]
+
+    header = ["R", "S", "h", "slot"] if with_slot else ["R", "S", "h"]
+
+    def _fmt_row(r: Dict) -> List[str]:
+        base = [r["R_hex"], hex(r["S_int"]), hex(r["h_int"])]
+        if with_slot:
+            base.append(str(r.get("slot", 0)))
+        return base
 
     if out_file:
         os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
         with open(out_file, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["R", "S", "h"])
+            w.writerow(header)
             for r in records:
-                w.writerow([r["R_hex"], hex(r["S_int"]), hex(r["h_int"])])
+                w.writerow(_fmt_row(r))
         return len(records), 1 if records else 0
 
     if out_dir:
@@ -249,9 +261,9 @@ def write_grouped_csvs(
             with open(fp, "a", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 if write_header:
-                    w.writerow(["R", "S", "h"])
+                    w.writerow(header)
                 for r in rows:
-                    w.writerow([r["R_hex"], hex(r["S_int"]), hex(r["h_int"])])
+                    w.writerow(_fmt_row(r))
         return len(records), len(grouped)
     return len(records), 0
 
@@ -378,6 +390,7 @@ def stream_address_sigs_rpc(
     max_retries: int = 6,
     all_signers: bool = False,
     no_resume: bool = False,
+    with_slot: bool = False,
 ) -> Tuple[int, int]:
     """
     Streaming, chunked, crash-safe Solana address downloader:
@@ -409,7 +422,7 @@ def stream_address_sigs_rpc(
         os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
         if not os.path.exists(out_file) or no_resume:
             with open(out_file, "w", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerow(["R", "S", "h"])
+                csv.writer(f).writerow(["R", "S", "h", "slot"] if with_slot else ["R", "S", "h"])
 
     lim_str = "ALL" if limit <= 0 else str(limit)
     print(f"[STREAM] Downloading {address} | limit={lim_str} | chunk={chunk_size} | batch={batch_size} | delay={delay_s}s")
@@ -436,10 +449,13 @@ def stream_address_sigs_rpc(
             for tx_res in res_list:
                 if tx_res and isinstance(tx_res.get("transaction"), list):
                     try:
+                        tx_slot = tx_res.get("slot", 0)
                         raw = base64.b64decode(tx_res["transaction"][0])
                         recs = parse_solana_raw_tx(raw, verify=verify)
                         if verify:
                             recs = [r for r in recs if r["valid"]]
+                        for r in recs:
+                            r["slot"] = tx_slot
                         total_parsed += len(recs)
                         if all_signers:
                             chunk_records.extend(recs)
@@ -456,9 +472,12 @@ def stream_address_sigs_rpc(
                 with open(out_file, "a", newline="", encoding="utf-8") as f:
                     w = csv.writer(f)
                     for r in chunk_records:
-                        w.writerow([r["R_hex"], hex(r["S_int"]), hex(r["h_int"])])
+                        row_v = [r["R_hex"], hex(r["S_int"]), hex(r["h_int"])]
+                        if with_slot:
+                            row_v.append(str(r.get("slot", 0)))
+                        w.writerow(row_v)
             elif out_dir:
-                write_grouped_csvs(chunk_records, out_dir=out_dir)
+                write_grouped_csvs(chunk_records, out_dir=out_dir, with_slot=with_slot)
 
         total_txs += len(sig_infos)
         total_saved += len(chunk_records)
@@ -581,6 +600,7 @@ def main():
     ap.add_argument("--out-dir", type=str, default="", help="Output directory for per-signer CSVs")
     ap.add_argument("--verify", action="store_true", help="Cryptographically verify every parsed signature ([S]B == R+[h]A)")
     ap.add_argument("--all-signers", action="store_true", help="Keep signatures of ALL signers in fetched txs (not only --address)")
+    ap.add_argument("--with-slot", action="store_true", help="Include 4th CSV column `slot` (enables H48 slot-correlation audit)")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic Legacy & Versioned v0 self-test")
     args = ap.parse_args()
 
@@ -605,7 +625,7 @@ def main():
             args.rpc, args.address, out_file=out_f, out_dir=out_d,
             limit=args.limit, chunk_size=args.chunk_size, batch_size=args.batch_size,
             delay_s=args.delay, verify=args.verify, max_retries=args.retries,
-            all_signers=args.all_signers, no_resume=args.no_resume,
+            all_signers=args.all_signers, no_resume=args.no_resume, with_slot=args.with_slot,
         )
         dest = os.path.abspath(out_f if out_f else out_d)
         print(f"[DONE] Streamed {n_txs} txs -> saved {n_saved} Ed25519 (R, S, h) signatures -> {dest}")
