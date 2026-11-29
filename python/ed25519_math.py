@@ -266,11 +266,15 @@ def load_ed25519_file(path: str) -> Dict:
                     skipped += 1
                     continue
                 h_val %= ED_L
-                r_int = _parse_int_or_hex(r_tok)
-                if r_int is None:
-                    skipped += 1
-                    continue
-                r_norm_hex = f"{r_int:064x}" if len(r_hex_clean) != 64 else r_hex_clean
+                if len(r_hex_clean) == 64 and all(c in "0123456789abcdef" for c in r_hex_clean):
+                    r_norm_hex = r_hex_clean
+                    r_int = int.from_bytes(bytes.fromhex(r_norm_hex), "little")
+                else:
+                    r_int = _parse_int_or_hex(r_tok)
+                    if r_int is None:
+                        skipped += 1
+                        continue
+                    r_norm_hex = f"{r_int:064x}"
             else:
                 try:
                     r_bytes = bytes.fromhex(r_hex_clean.zfill(64))
