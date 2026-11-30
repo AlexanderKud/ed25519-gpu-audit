@@ -587,6 +587,10 @@ def _run_gpu_xray_batch_ed(
             for tok in toks[3:]:
                 if tok.startswith("SUB_BIN="):
                     out[cur_tag]["sub_bins"][h_i] = float(tok.split("=")[1])
+        elif cur_tag and ln.startswith("PATCH_H "):
+            toks = ln.split()
+            h_i = int(toks[1])
+            out[cur_tag].setdefault("spec_patches", {})[h_i] = [float(x) for x in toks[2:35]]
         elif cur_tag and ln.startswith("HARM_SUM "):
             for tok in ln.split()[1:]:
                 if tok.startswith("SNR="):
@@ -812,6 +816,7 @@ def fast_gpu_dual_xray_ed(
         "best_h": (best_h, best_snr), "best_div": (best_div_name, best_div_snr),
         "ext_mode": ext_mode, "ext_snr": ext_snr, "n_pairs": n_pairs,
         "sub_bin": eff_bin, "d_approx": d_approx, "win_slice": win_slice, "elapsed_s": dt,
+        "h_snrs": h_snrs, "spec_patches": prim.get("spec_patches", {}),
     }
 
 
@@ -1209,6 +1214,31 @@ def run_ed25519_audit(
                     if res is not None:
                         return _report_hit(res[0], f"ED25519_XRAY_NONCONVEX_H{h_mul}")
         elif br.get("suspect"):
+            # 1D-CNN Spectral Pattern Detector + Prefix Peeling on grey-zone spectra
+            if br.get("spec_patches"):
+                try:
+                    import spectral_cnn as scnn
+                    cnn = scnn.get_pretrained_spectral_cnn()
+                    cnn_p = cnn.predict(
+                        br["spec_patches"], br.get("h_snrs", {}),
+                        br.get("dmf_snr", 0.0), br.get("ccf_deep_snr", 0.0), br.get("ccf_even_snr", 0.0),
+                        prob_thresh=0.90,
+                    )
+                    if cnn_p["signal"]:
+                        print(
+                            f"  [1D-CNN SPECTRAL PATTERN] class={cnn_p['pred_class']} P(sig)={cnn_p['p_signal']:.3f} "
+                            f"(h1={br['snr_h1']:.2f}) -> Prefix Peeling + BKZ!"
+                        )
+                        d_peel, kb_peel = iterative_xray_peel_ed(data["t_list"], data["u_list"], br["d_approx"], n_extra_passes=1)
+                        res_cn = solve_msb_bkz_ed(data["t_list"], data["u_list"], data, d_approx=d_peel)
+                        if res_cn is not None:
+                            return _report_hit(res_cn[0], f"ED25519_1D_CNN_{cnn_p['pred_class']}_{kb_peel}b")
+                        append_hit_log(
+                            suspects_log, csv_path, f"ED25519_1D_CNN_{cnn_p['pred_class']}",
+                            f"P(sig)={cnn_p['p_signal']:.3f}, h1={br['snr_h1']:.2f}, d_prefix=0x{d_peel:064x}",
+                        )
+                except Exception:
+                    pass
             # X63: Even/Odd Split-Half Spectral Cross-Coherence confirmation for grey-zone suspects!
             if n >= 130:
                 x63 = adv.check_x63_even_odd_coherence_ed(data["t_list"], data["u_list"], _run_gpu_xray_batch_ed)
