@@ -1116,6 +1116,20 @@ def run_ed25519_audit(
     if bh_res is not None:
         return _report_hit(bh_res[0], bh_res[1])
 
+    # Neural Lattice-Reduced Inlier Scorer: separates useful signatures from 15-30% outliers!
+    if 24 <= n <= 240:
+        try:
+            import lattice_inlier_net as lin
+            nl_hit = lin.neural_filter_and_solve_hnp(
+                data["t_list"], data["u_list"], data, verify_ed25519_key,
+                lambda M, m_eq, Wd, Wt, da, dat, vf: adv.bdd_predicate_search_ed(M, m_eq, Wd, Wt, da, dat, vf, mode="unclamped"),
+                modulus=ED_L, bits_list=(24, 16), n_subsets=48,
+            )
+            if nl_hit is not None:
+                return _report_hit(nl_hit[0], f"ED25519_{nl_hit[1]}")
+        except Exception:
+            pass
+
     # N38/N39: Fast O(n) Bitwise Entropy / Stuck Bits & Lag-1..8 Autocorrelation
     stat_res = adv.check_bit_entropy_and_autocorr_ed(data)
     if stat_res["anomaly"]:
