@@ -981,12 +981,6 @@ def run_ed25519_audit(
     print("================================================================================")
     print(f" Ed25519 Zero-Knowledge GPU Audit: {csv_path}")
     print("================================================================================")
-    data = ed.load_ed25519_file(csv_path)
-    n = data["count"]
-    print(f"[1/3] Loaded {n} valid unique Ed25519 signatures (skipped {data['skipped']}).")
-    if n < 4:
-        print("ERROR: Too few signatures (need >= 4).")
-        return None
 
     def _report_hit(a_mod: int, method: str, extra: str = "") -> int:
         a_full, is_cl = lift_clamped_scalar(a_mod)
@@ -1004,6 +998,43 @@ def run_ed25519_audit(
             print("     ", ln)
         append_hit_log(out_log, csv_path, method, det)
         return a_mod
+
+    # Million-Scale Streaming Selector for large files (>= 10 MB, i.e. 50k - 2M+ rows)
+    curated_tmp_csv = None
+    work_csv_path = csv_path
+    try:
+        fsize_mb = os.path.getsize(csv_path) / (1024.0 * 1024.0)
+        if fsize_mb >= 10.0:
+            import million_scale_selector as mss
+            import tempfile
+            print(f"[0/3] Large file detected ({fsize_mb:.1f} MB) -> running Million-Scale Streaming Selector...")
+            sel_holder: Dict = {}
+            ms_hit = mss.solve_million_scale_file(
+                csv_path, verify_ed25519_key, _run_gpu_xray_batch_ed,
+                modulus=ED_L, curve="ed25519", verbose=True, sel_out=sel_holder,
+            )
+            if ms_hit is not None:
+                return _report_hit(ms_hit[0], f"ED25519_{ms_hit[1]}")
+            if sel_holder.get("count", 0) > 40_000:
+                fd_t, curated_tmp_csv = tempfile.mkstemp(prefix="ed25519_curated_", suffix=".csv")
+                os.close(fd_t)
+                n_exp = mss.export_selected_subset_csv(csv_path, sel_holder, curated_tmp_csv, max_total=30_000)
+                print(f"[0/3] Curated {n_exp:,} highest-priority signatures out of {sel_holder['count']:,} for deep audit.")
+                work_csv_path = curated_tmp_csv
+    except Exception as _ms_exc:
+        print(f"  [MILLION-SELECTOR WARNING] {_ms_exc}")
+
+    data = ed.load_ed25519_file(work_csv_path)
+    if curated_tmp_csv and os.path.exists(curated_tmp_csv):
+        try:
+            os.remove(curated_tmp_csv)
+        except OSError:
+            pass
+    n = data["count"]
+    print(f"[1/3] Loaded {n} valid unique Ed25519 signatures (skipped {data['skipped']}).")
+    if n < 4:
+        print("ERROR: Too few signatures (need >= 4).")
+        return None
 
     # Step 1.5: Ed25519-Exclusive Instant Checks (Low-Order R in E[8], Torsion-8/Malleability,
     #           Nonce Reuse, Single-Bit Fault +/-2^b, & Linear Step / Affine LCG)
