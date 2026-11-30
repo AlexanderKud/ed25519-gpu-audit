@@ -169,6 +169,8 @@ def main():
         record_hit(fp, a_k, m_s)
     for fp, (a_k, m_s) in res_comp.check_cross_key_fault_graph_ed(file_cache, ea.verify_ed25519_key).items():
         record_hit(fp, a_k, m_s)
+    for fp, (a_k, m_s) in res_comp.check_cross_file_slot_diff_graph_ed(file_cache, ea.verify_ed25519_key).items():
+        record_hit(fp, a_k, m_s)
 
     # Echelon 1: Nonce reuse, Linear step, Geo/Topo/Chaos
     e1_set: Set[str] = set(state["e1_done"])

@@ -480,7 +480,6 @@ def check_advanced_spectral_stats_ed(data: Dict, slots: Optional[List[int]] = No
         out["anomaly"] = True
     return out
 
-
 # ==============================================================================
 # 4. Final 7 Items: N31 (Pubkey Merge), X43 (3-Wallet Additive), X68 (Cepstrum),
 #    X76/X77 (MI & Top-16b), Y62 (Rosenstein Lyapunov), Y80 (Slot Bot Clustering)
@@ -671,3 +670,126 @@ def check_final_dynamics_and_cepstrum_ed(data: Dict, slots: Optional[List[int]] 
     if out["flags"]:
         out["anomaly"] = True
     return out
+
+
+def check_cross_file_slot_diff_graph_ed(
+    datasets: Dict[str, Dict],
+    verify_fn: Callable[[int, Dict, int], bool],
+    max_slot_gap: int = 5,
+    max_pairs_checked: int = 12000,
+) -> Dict[str, Tuple[int, str]]:
+    """
+    Cross-File Slot-Aligned Difference Graph (MEV Bot Farm Scanner):
+    For wallets with `slot_list` (from `solana_sig_parser.py --with-slot`), indexes all
+    signatures by Solana slot and checks cross-wallet pairs ONLY within `|slot_B - slot_A| <= max_slot_gap`.
+    Detects shared counter / PRNG offset `R_B - R_A = [delta]B` (delta in +/-1..256 or +/-2^b)
+    across thousands of signatures in O(nearby_slot_pairs), solving BOTH keys from 2 links via 2x2 mod L!
+    """
+    slot_wallets = {w: d for w, d in datasets.items() if d.get("slot_list") and d["count"] >= 2}
+    if len(slot_wallets) < 2:
+        return {}
+
+    # Build fast lookup table for delta in +/-1..256 and +/-2^b
+    _, pow2_tbl = adv._get_pow2_points_and_table()
+    small_pts = []
+    small_meta = []
+    Q = ed.ED_B
+    for step in range(1, 257):
+        small_pts.append(Q)
+        small_meta.append((step, f"+{step}"))
+        small_pts.append(ed.point_neg(Q))
+        small_meta.append(((ED_L - step) % ED_L, f"-{step}"))
+        Q = ed.point_add(Q, ed.ED_B)
+    diff_tbl = dict(pow2_tbl)
+    for enc, m in zip(adv.batch_encode_points(small_pts), small_meta):
+        if enc not in diff_tbl:
+            diff_tbl[enc] = m
+
+    # Index by slot -> list of (wallet_id, row_idx)
+    slot_idx: Dict[int, List[Tuple[str, int]]] = {}
+    for w, d in slot_wallets.items():
+        for i, sl in enumerate(d["slot_list"]):
+            if sl and sl > 0:
+                slot_idx.setdefault(int(sl), []).append((w, i))
+    if not slot_idx:
+        return {}
+
+    pt_cache: Dict[Tuple[str, int], Optional[Tuple[int, int, int, int]]] = {}
+
+    def _get_pt(w: str, idx: int):
+        key = (w, idx)
+        if key not in pt_cache:
+            pt_cache[key] = ed.decode_point(bytes.fromhex(slot_wallets[w]["R_hex_list"][idx].zfill(64)))
+        return pt_cache[key]
+
+    # Collect nearby cross-wallet pairs (|slot_B - slot_A| <= max_slot_gap)
+    sorted_slots = sorted(slot_idx.keys())
+    pair_batch = []
+    seen_pairs = set()
+    for si, sl_a in enumerate(sorted_slots):
+        entries_a = slot_idx[sl_a]
+        for sj in range(si, len(sorted_slots)):
+            sl_b = sorted_slots[sj]
+            if sl_b - sl_a > max_slot_gap:
+                break
+            entries_b = slot_idx[sl_b]
+            for wa, ia in entries_a:
+                for wb, ib in entries_b:
+                    if wa == wb:
+                        continue
+                    # Canonical ordering wa < wb
+                    if wa > wb:
+                        wa2, ia2, wb2, ib2 = wb, ib, wa, ia
+                    else:
+                        wa2, ia2, wb2, ib2 = wa, ia, wb, ib
+                    pk = (wa2, ia2, wb2, ib2)
+                    if pk in seen_pairs:
+                        continue
+                    seen_pairs.add(pk)
+                    pa, pb = _get_pt(wa2, ia2), _get_pt(wb2, ib2)
+                    if pa is not None and pb is not None:
+                        pair_batch.append((wa2, ia2, wb2, ib2, ed.point_add(pb, ed.point_neg(pa))))
+                    if len(pair_batch) >= max_pairs_checked:
+                        break
+                if len(pair_batch) >= max_pairs_checked:
+                    break
+            if len(pair_batch) >= max_pairs_checked:
+                break
+        if len(pair_batch) >= max_pairs_checked:
+            break
+
+    if not pair_batch:
+        return {}
+
+    # Batch-encode all (R_B - R_A) points in one fast Montgomery inversion!
+    encs = adv.batch_encode_points([x[4] for x in pair_batch])
+    links_by_pair: Dict[Tuple[str, str], List[Tuple[int, int, int, str]]] = {}
+    for (wa, ia, wb, ib, _), enc in zip(pair_batch, encs):
+        hit = diff_tbl.get(enc)
+        if hit is not None:
+            delta_mod, lbl = hit
+            links_by_pair.setdefault((wa, wb), []).append((ia, ib, delta_mod, lbl))
+
+    solved: Dict[str, Tuple[int, str]] = {}
+    for (wa, wb), links in links_by_pair.items():
+        if len(links) < 2:
+            continue
+        da_d, db_d = slot_wallets[wa], slot_wallets[wb]
+        (ia1, ib1, d1, l1), (ia2, ib2, d2, l2) = links[0], links[1]
+        # r_B - r_A = delta  =>  (S_B - h_B*a_B) - (S_A - h_A*a_A) = delta
+        # => h_A*a_A - h_B*a_B = delta + S_A - S_B (mod L)
+        A1, B1 = da_d["h_list"][ia1] % ED_L, (-db_d["h_list"][ib1]) % ED_L
+        R1 = (d1 + da_d["S_list"][ia1] - db_d["S_list"][ib1]) % ED_L
+        A2, B2 = da_d["h_list"][ia2] % ED_L, (-db_d["h_list"][ib2]) % ED_L
+        R2 = (d2 + da_d["S_list"][ia2] - db_d["S_list"][ib2]) % ED_L
+        det = (A1 * B2 - B1 * A2) % ED_L
+        if det == 0:
+            continue
+        inv_det = pow(det, -1, ED_L)
+        aa = ((R1 * B2 - B1 * R2) * inv_det) % ED_L
+        ab = ((A1 * R2 - R1 * A2) * inv_det) % ED_L
+        if verify_fn(aa, da_d, 4) and verify_fn(ab, db_d, 4):
+            tag = f"CROSS_FILE_SLOT_DIFF({l1},{l2})"
+            solved[wa] = (aa, tag)
+            solved[wb] = (ab, tag)
+    return solved
