@@ -1116,6 +1116,19 @@ def run_ed25519_audit(
     if bh_res is not None:
         return _report_hit(bh_res[0], bh_res[1])
 
+    # Full-File Small-m LLL RANSAC across ALL n rows (catches 5-15% shuffled >=80b/128b leaks in 20k+ files)
+    if n >= 20:
+        try:
+            import lattice_inlier_net as lin
+            ff_hit = lin.full_file_small_m_ransac_hnp(
+                data["t_list"], data["u_list"], data, verify_ed25519_key,
+                modulus=ED_L, max_trials_m3=2500, max_trials_m4=8000,
+            )
+            if ff_hit is not None:
+                return _report_hit(ff_hit[0], f"ED25519_{ff_hit[1]}")
+        except Exception:
+            pass
+
     # Neural Lattice-Reduced Inlier Scorer: separates useful signatures from 15-30% outliers!
     if 24 <= n <= 240:
         try:
