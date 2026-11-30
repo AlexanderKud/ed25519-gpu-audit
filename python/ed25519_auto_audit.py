@@ -1285,25 +1285,36 @@ def run_ed25519_audit(
                         return _report_hit(res_c[0], f"ED25519_X63_COHERENT_MSB_{res_c[1]}b")
             append_hit_log(suspects_log, csv_path, "ED25519_GREY_ZONE_SUSPECT", f"h1={br['snr_h1']:.2f}, hs={br['hs_snr']:.2f}")
         elif n >= 140:
-            # 3-Pass Iterative Neural Pruning ("Centrifuge") -> GPU 2^23 cuFFT + 1D-CNN (catches 15-25% mixed outliers!)
+            # 3-Pass Iterative Neural Pruning ("Centrifuge") -> GPU 2^23 cuFFT + 1D-CNN (dual-scale 20b & 16b!)
             try:
                 import lattice_inlier_net as lin
-                pr3 = lin.iterative_neural_prune_and_fft_xray(
-                    data["t_list"], data["u_list"], _run_gpu_xray_batch_ed, modulus=ED_L, est_bits=20
+                for est_b in (20, 16):
+                    pr3 = lin.iterative_neural_prune_and_fft_xray(
+                        data["t_list"], data["u_list"], _run_gpu_xray_batch_ed, modulus=ED_L, est_bits=est_b
+                    )
+                    if pr3["found"]:
+                        print(
+                            f"  [3-PASS NEURAL PRUNING ({est_b}b) -> FFT HIT!] {pr3['cnn_class']} SNR={pr3['snr']:.2f} "
+                            f"quals={pr3['pass_quals']} ({pr3['elapsed_s']:.2f}s) -> BKZ!"
+                        )
+                        ci = pr3["clean_indices"]
+                        res_pr = solve_msb_bkz_ed([data["t_list"][i] for i in ci], [data["u_list"][i] for i in ci], data, d_approx=pr3["d_approx"])
+                        if res_pr is not None:
+                            return _report_hit(res_pr[0], f"ED25519_3PASS_NEURAL_PRUNE_{est_b}b_{res_pr[1]}b")
+                        append_hit_log(
+                            suspects_log, csv_path, f"ED25519_3PASS_NEURAL_PRUNE_{est_b}b_{pr3['cnn_class']}",
+                            f"SNR={pr3['snr']:.2f}, quals={pr3['pass_quals']}, d_approx=0x{pr3['d_approx']:064x}",
+                        )
+                        break
+
+                # Fast Neural C-Divisor Sieve + 3-Pass Centrifuge for Ed25519
+                cd_hit = lin.sieve_and_prune_cdivisors_hnp(
+                    data["t_list"], data["u_list"], data, verify_ed25519_key,
+                    lambda M, m_eq, Wd, Wt, da, dat, vf: adv.bdd_predicate_search_ed(M, m_eq, Wd, Wt, da, dat, vf, mode="unclamped"),
+                    xray_batch_fn=_run_gpu_xray_batch_ed, modulus=ED_L,
                 )
-                if pr3["found"]:
-                    print(
-                        f"  [3-PASS NEURAL PRUNING -> FFT HIT!] {pr3['cnn_class']} SNR={pr3['snr']:.2f} "
-                        f"quals={pr3['pass_quals']} ({pr3['elapsed_s']:.2f}s) -> BKZ!"
-                    )
-                    ci = pr3["clean_indices"]
-                    res_pr = solve_msb_bkz_ed([data["t_list"][i] for i in ci], [data["u_list"][i] for i in ci], data, d_approx=pr3["d_approx"])
-                    if res_pr is not None:
-                        return _report_hit(res_pr[0], f"ED25519_3PASS_NEURAL_PRUNE_FFT_{res_pr[1]}b")
-                    append_hit_log(
-                        suspects_log, csv_path, f"ED25519_3PASS_NEURAL_PRUNE_{pr3['cnn_class']}",
-                        f"SNR={pr3['snr']:.2f}, quals={pr3['pass_quals']}, d_approx=0x{pr3['d_approx']:064x}",
-                    )
+                if cd_hit is not None:
+                    return _report_hit(cd_hit[0], f"ED25519_{cd_hit[3]}")
             except Exception:
                 pass
             # X64: Cross-Window Coherent Bin-Stacking (RAW + Intra-Window DIFF across K=4..6 windows)
