@@ -1011,7 +1011,9 @@ def run_ed25519_audit(
             sel_holder: Dict = {}
             ms_hit = mss.solve_million_scale_file(
                 csv_path, verify_ed25519_key, _run_gpu_xray_batch_ed,
-                modulus=ED_L, curve="ed25519", verbose=True, sel_out=sel_holder,
+                modulus=ED_L, curve="ed25519",
+                deep_45bit=(dead_zone or ultra_xray),
+                verbose=True, sel_out=sel_holder,
             )
             if ms_hit is not None:
                 return _report_hit(ms_hit[0], f"ED25519_{ms_hit[1]}")
